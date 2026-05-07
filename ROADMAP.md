@@ -1,131 +1,113 @@
-# AgentTuring — ROADMAP
+# Roadmap (Four-Repo Canonical)
 
-**Role:** autonoetic experimental product (per [`engine#ADR-030`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-030-four-repo-governance.md)).
-**Dominant constraint:** continuity of self.
-**Horizon:** v1.0 at 3 months; v2.0 at 12 months (inventory-clear).
-**v1.0 acceptance:** five Hypothesis property tests pass over a 30-day continuous run (see [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) for the test plan).
+**Identical copies live in every repo of the four-repo system:**
 
-## What this roadmap is
+- [`BlakeMatthews-dev/maistro-engine`](https://github.com/BlakeMatthews-dev/maistro-engine) (substrate)
+- [`BlakeMatthews-dev/Project_mAIstro`](https://github.com/BlakeMatthews-dev/Project_mAIstro) (single-tenant secure multi-user)
+- [`BlakeMatthews-dev/AgentTuring`](https://github.com/BlakeMatthews-dev/AgentTuring) (autonoetic experiment)
+- [`agent-stronghold/stronghold`](https://github.com/agent-stronghold/stronghold) (multi-tenant enterprise)
 
-The **full** AgentTuring roadmap. Items are tagged with their owning repo:
+Any edit lands in all four (or, until registry CI ships, in as many as the editor has access to). The full BACKLOG is the companion: see [`BACKLOG.md`](BACKLOG.md). The four-repo governance that defines this layout is [`engine#ADR-030`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-030-four-repo-governance.md).
 
-- `[turing-NNN]` — work that lives in this repo
-- `[engine#engine-NNN]` — substrate work in `maistro-engine` that this product depends on
-- `[sh#sh-NNN]` — cross-product work in `stronghold` (rare; only where an A2A or engine-template change affects Turing)
+See also: [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) (this product's v1.0 detail — self-consistency property tests).
 
-[`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) is the v1.0 source of truth and the workstream / property-test detail. This file is the longer horizon plus per-version itemisation.
+## Item ID convention (per [`engine#ADR-031`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-031-front-matter-and-registry.md))
 
-## Replaces
+Every roadmap and backlog item is tagged by its **owning repo**:
 
-This ROADMAP supersedes the previous `ROADMAP.md` (~36KB, blob-identical to `agent-stronghold/stronghold` at the time of the four-repo split). That content described Stronghold's build phases and is preserved in stronghold's repo where it belongs.
+| Prefix | Repo | Concern |
+|---|---|---|
+| `engine-NNN` | `maistro-engine` | Substrate library, canonical ADRs, Copier templates, registry CI |
+| `maistro-NNN` | `Project_mAIstro` | Single-tenant multi-user product (self-hosting, household/team UX) |
+| `turing-NNN` | `AgentTuring` | Autonoetic experimental product (continuity of self) |
+| `sh-NNN` | `stronghold` | Multi-tenant enterprise product (compliance + isolation) |
 
-## v1.0 — measurable autonoesis (3 months)
+Cross-repo references use `[repo#item-id]` notation, e.g. `[engine#engine-030]` or `[turing#turing-035]`.
 
-### M1 — Self-model substrate (weeks 1–4)
+## The system at a glance
 
-- `[turing-001]` HEXACO-24 personality + weekly re-test runner + drift-bound assertion
-- `[turing-002]` Mood vector with decay curve + bounded delta
-- `[turing-003]` Drive store with reinforcement and decay
-- `[turing-004]` `SelfModel`, `Mood`, `Drive` registered as ontology entities
-- Depends on `[engine#engine-030]` Ontology Semantic facet shipped
+| Repo | Role | Dominant constraint |
+|---|---|---|
+| `maistro-engine` | Substrate library + canonical ADRs + Copier templates + registry CI | n/a (it is the substrate) |
+| `Project_mAIstro` | Single-tenant secure multi-user product | **Ease of self-hosting** |
+| `AgentTuring` | Autonoetic experimental agent | **Continuity of self** |
+| `stronghold` | Multi-tenant enterprise product | **Multi-tenant isolation** |
 
-### M2 — Episodic memory + provenance (weeks 2–6)
+## Horizons (per [`engine#ADR-030`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-030-four-repo-governance.md))
 
-- `[turing-010]` 7-tier memory implementation (OBSERVATION → WISDOM)
-- `[turing-011]` Weight floors enforced for REGRET (≥ 0.6) and WISDOM (≥ 0.9)
-- `[turing-012]` Activation graph with self-authored edges
-- `[turing-013]` Todo → episode provenance enforcement
-- Depends on `[engine#ADR-016]` episodic-store, `[engine#ADR-017]` outcome-store
+- **v1.0** — 3 months. Per-product MVPs ship; substrate code parity reached.
+- **v1.1–1.3** — 3–12 months. Hardening and inventory drainage.
+- **v2.0** — 12 months. Inventory-clear: every accepted ADR/spec is `Implemented`, `Superseded`, or `Abandoned`.
 
-### M3 — Self-talk loop (weeks 3–7)
+---
 
-- `[turing-020]` Continuous self-talk loop runs without human input
-- `[turing-021]` Awareness loop hz tunable per Copier knob (`engine#engine-011`)
-- `[turing-022]` Memory consolidation job at idle
-- `[turing-023]` Dossier generation
+## v1.0 (3 months) — organised by cross-repo phase
 
-### M4 — Self-consistency property tests (weeks 6–10)
+> See the canonical copy at [`maistro-engine/ROADMAP.md`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/ROADMAP.md) for the full table content. This file mirrors it verbatim. The four-repo phase headings (A foundation, B templates, C drift closure, D substrate code parity, E per-product v1.0, F contracts as the bar) coordinate work across `engine-NNN`, `maistro-NNN`, `turing-NNN`, and `sh-NNN` items.
 
-- `[turing-030]` Identity continuity property test
-- `[turing-031]` Narrative consistency property test
-- `[turing-032]` Decision provenance property test
-- `[turing-033]` Mood plausibility property test
-- `[turing-034]` Memory floor preservation property test
-- `[turing-035]` 30-day staging run with all five tests asserted
-- Depends on `[engine#engine-038]` reliability primitives (so the run itself is stable)
+For the live tabular content (Phase A through Phase F + v1.1/1.2/1.3/2.0), [BACKLOG.md](BACKLOG.md) groups items by owning repo with full status, gap markers, and milestone assignment.
 
-### M5 — Polish + bootstrap (weeks 9–12)
+## Cross-repo dependency graph (v1.0 critical path)
 
-- `[turing-040]` Reading-order docs aligned with template knob set
-- `[turing-041]` Strip Stronghold-only content from `ARCHITECTURE.md`, `BACKLOG.md`, `src/`
-- `[turing-042]` Migrate the 31 `ADR-K8S-*` records out of this repo to stronghold (see `[sh#sh-020]`)
-- `[turing-043]` Bootstrap into `engine/templates/autonoetic/` per `[engine#engine-011]`
+```
+engine-001 (Registry CI)
+    │
+    ├─→ engine-002 (INVENTORY auto-regen)
+    ├─→ engine-021 (Memory dedup)
+    │       └─→ turing-091 + maistro-091 (Substrate recast)
+    ├─→ engine-022 (Catalog dedup)
+    │       └─→ maistro-092 (catalog Substrate recast)
+    ├─→ turing-090 + sh-090 + maistro-090 (front-matter)
+    └─→ (CI flips hard at day 30)
 
-## v1.1 — the autonoetic stack hardens (3–6 months)
+engine-010/011/012 (Copier templates)
+    │
+    ├─→ maistro-095 (bootstrap into single-tenant template)
+    ├─→ turing-043 (bootstrap into autonoetic template)
+    └─→ sh-095 (bootstrap into multi-tenant template)
 
-- `[turing-050]` Lineage queries: "what did you used to think about X?" returns a tracked snapshot
-- `[turing-051]` Dream loop (offline replay + consolidation; ports `Project_mAIstro#S-025` if applicable)
-- `[turing-052]` Phantom execution: the self can simulate a route without committing
-- `[turing-053]` Adversarial hardening of the self-model (substrate-agnostic; consumes `[engine#engine-038]` chaos primitives if shipped)
+engine-030 (Ontology)
+    └─→ turing-004 (SelfModel/Mood/Drive ontology registration)
 
-## v1.2 — RASO inner loop formalised (6–9 months)
+engine-031 (Observability)
+    ├─→ turing-020 (self-talk loop instrumentation)
+    └─→ sh-060 (audit chain)
 
-- `[turing-060]` `epic-13-hyperagents-meta-level` formalised as Turing-specific RASO
-- `[turing-061]` Auditor → Mason → extract → store → track inner cycle wired to Turing's self-talk
-- `[turing-062]` Tournament-based agent evolution scaffolding wired to internal-only routing (no production traffic)
-- Depends on `[engine#engine-051]` Forge iteration loop primitive (if generalised)
+engine-032 (Reliability)
+    ├─→ turing-035 (30-day staging run stability)
+    └─→ sh-050 (on-prem + cloud parity)
 
-## v1.3 — RASO meta-agent (9–12 months)
-
-- `[turing-070]` Meta-agent that modifies Turing's activation graph structure
-- `[turing-071]` Parameter-sensitivity learner: which knobs to turn by inches, which by leaps
-- `[turing-072]` Self-modifying graph runs against the property tests; if any test fails, the modification is rejected
-
-## v2.0 — cross-self portability (12+ months)
-
-- `[turing-080]` Export self-model into a fresh Conduit; the imported self answers consistency tests as the same self
-- `[turing-081]` Long-horizon recall ("do you remember the day in M2 when…") with confidence calibration
-- `[turing-082]` Mood + drives synthesised from imported episodic record (if a self is imported with no live mood)
-- `[turing-083]` Confidence-calibrated routing: classifier uncertainty → model tier (substrate piece if it generalises)
-
-## Non-goals (for any AgentTuring version)
-
-- **Multi-tenancy.** Owned by `stronghold`. Turing is single-self by definition.
-- **Self-host UX.** Owned by `Project_mAIstro`.
-- **Production deployment.** Turing is an experimental product. v1.0 is the demonstration that autonoesis is achievable, not that it is operable at scale.
-- **K8s topology.** Owned by `stronghold`; the 31 `ADR-K8S-*` records currently in this repo migrate out per `[turing-042]` and `[sh#sh-020]`.
-- **Compliance frameworks (OWASP / NIST / EU AI Act).** Owned by `stronghold`. Turing is not a compliance target.
-
-## Cross-repo dependency map
-
-Critical engine items Turing v1.0 needs:
-
-| Engine item | Turing item(s) it unblocks |
-|---|---|
-| `[engine#engine-001]` Registry CI | front-matter on Turing specs (`turing-090`) |
-| `[engine#engine-011]` Copier autonoetic template | bootstrap (`turing-043`) |
-| `[engine#engine-030]` Ontology Semantic facet | self-model registration (`turing-004`) |
-| `[engine#engine-031]` Observability primitives | self-talk loop instrumentation (`turing-020`) |
-| `[engine#engine-032]` Reliability primitives | 30-day continuous run stability (`turing-035`) |
-| `[engine#engine-021]` Memory spec dedup | `turing-dossier`, `turing-memory-consolidator` recast (`turing-091`) |
+engine-020 (K8S-* migration coordinator)
+    ├─→ turing-042 (move out of AgentTuring)
+    └─→ sh-020 (receive into stronghold, renumber, substrate refs)
+```
 
 ## Progress dashboard
 
-Updated 2026-05-07 (manual; will be regenerated by registry CI once `[engine#engine-001]` lands):
+Updated 2026-05-07 (manual; will be regenerated by registry CI once `engine-001` lands):
 
 ```
-v1.0 M1 Self-model substrate     [·] ░░░░░░░░░░   0%   Pending engine ontology (engine-030)
-v1.0 M2 Episodic + provenance    [~] █████░░░░░  50%   7-tier memory + weight floors live; activation graph + provenance pending
-v1.0 M3 Self-talk loop           [~] ███░░░░░░░  30%   `turing-self-talk-loop.yaml` spec exists; impl is a runnable sketch
-v1.0 M4 Property tests           [·] ░░░░░░░░░░   0%   Specified in ROADMAP-v1.0.md; not yet written
-v1.0 M5 Polish + bootstrap       [·] ░░░░░░░░░░   0%   Pending engine template (engine-011)
+Phase A Foundation enforcement      [~] ████████░░  80%
+Phase B Templates bootstrapped      [·] ░░░░░░░░░░   0%
+Phase C Drift closure                [~] █████░░░░░  50%
+Phase D Substrate code parity        [·] ░░░░░░░░░░   0%
+Phase E.maistro mAIstro v1.0         [·] ░░░░░░░░░░   0%
+Phase E.turing  Turing v1.0          [~] ██░░░░░░░░  20%
+Phase E.sh      Stronghold v1.0      [~] ██████░░░░  60%
+Phase F Contracts as the bar         [~] ███░░░░░░░  30%
 ```
 
 Legend: `[x]` complete | `[~]` in progress | `[·]` not started
 
+## Per-product detail
+
+- mAIstro v1.0 detail — see [`Project_mAIstro/ROADMAP-v1.0.md`](https://github.com/BlakeMatthews-dev/Project_mAIstro/blob/main/ROADMAP-v1.0.md) (proposal pending; lives in `engine/docs/proposals/Project_mAIstro/` until applied)
+- Turing v1.0 detail — see [`AgentTuring/ROADMAP-v1.0.md`](https://github.com/BlakeMatthews-dev/AgentTuring/blob/main/ROADMAP-v1.0.md)
+- Stronghold v1.0 detail — see [`stronghold/ROADMAP-v1.0.md`](https://github.com/agent-stronghold/stronghold/blob/main/ROADMAP-v1.0.md)
+
 ## Maintenance
 
-- New items get appended; status changes happen in-place.
-- IDs are stable. Items never get renumbered.
-- Items shipped get `Implemented` in [`BACKLOG.md`](BACKLOG.md) with the PR linked.
-- This file and `BACKLOG.md` are the AgentTuring-side coordination surface; engine work it depends on lives in `engine#BACKLOG.md`.
+- This file is **identical across all four repos**. Any edit lands in all four.
+- Items get appended; status changes happen in-place. IDs are stable; never renumbered.
+- Once `engine-001` (registry CI) ships, ROADMAP and BACKLOG are regenerated from front-matter; hand-edits then fail CI.
+- Conflicts between this canonical roadmap and a per-product `ROADMAP-v1.0.md` resolve in favor of this one, except for v1.0 acceptance test detail (which lives in the per-product file by design).

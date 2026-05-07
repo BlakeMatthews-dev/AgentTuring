@@ -1,16 +1,15 @@
-# AgentTuring — BACKLOG
+# Backlog (Four-Repo Canonical)
 
-The queue of autonoetic-product work. Items are tagged with their owning repo:
+**Identical copies live in every repo of the four-repo system.** Companion to [`ROADMAP.md`](ROADMAP.md). Every item is tagged with its **owning repo** via the prefix:
 
-- `[turing-NNN]` — work that lives in this repo
-- `[engine#engine-NNN]` — substrate work in `maistro-engine` that this product depends on
-- `[sh#sh-NNN]` — cross-product work in `stronghold` (rare)
+- `engine-NNN` — `maistro-engine`
+- `maistro-NNN` — `Project_mAIstro`
+- `turing-NNN` — `AgentTuring`
+- `sh-NNN` — `stronghold`
 
-Maintained per [`engine#ADR-030`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-030-four-repo-governance.md). Status follows [`engine#ADR-031`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-031-front-matter-and-registry.md) lifecycle.
+Cross-repo references use `[repo#item-id]` notation.
 
-## Replaces
-
-This BACKLOG supersedes the previous 56KB `BACKLOG.md` (blob-identical to stronghold's at the time of the four-repo split). That content was Stronghold-relevant and is preserved in stronghold's repo where it belongs.
+Maintained per [`engine#ADR-030`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-030-four-repo-governance.md). Status follows [`engine#ADR-031`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/adr/ADR-031-front-matter-and-registry.md) lifecycle. Gap markers per [`engine/docs/INVENTORY-ADRS-SPECS.md`](https://github.com/BlakeMatthews-dev/maistro-engine/blob/main/docs/INVENTORY-ADRS-SPECS.md).
 
 ## Status legend
 
@@ -19,6 +18,7 @@ This BACKLOG supersedes the previous 56KB `BACKLOG.md` (blob-identical to strong
 | Proposed | Open for discussion; not yet binding |
 | Accepted | Decision binding; implementation may follow |
 | Implemented | Decision shipped; production code matches |
+| Superseded | Replaced by a successor |
 | Blocked | A `blocked-by:` dependency is unmet |
 | Abandoned | Decision deliberately not taken (kept for traceability) |
 
@@ -32,231 +32,415 @@ This BACKLOG supersedes the previous 56KB `BACKLOG.md` (blob-identical to strong
 
 ---
 
-## v1.0 critical path
+## `maistro-engine` items
 
-### M1 — Self-model substrate
+### Foundation (M1 — weeks 1–4)
 
-**[turing-001] HEXACO-24 personality + weekly re-test — Proposed; `gap-impl` — v1.0 M1**
-- HEXACO-24 questionnaire authored as the "weekly check-in" the Conduit performs on itself
-- Re-test runs as a scheduled job; emits a `selfmodel.retest` event (per `engine#ADR-037`)
-- Drift bound: weekly L₂ distance ≤ 0.05 under no-stress conditions; first month calibrates this number
-- Tests: behavioral property test asserts drift bound (turing-030)
+**[engine-001] Registry CI tooling — Accepted; `gap-impl` — v1.0 M1**
+- Front-matter YAML validator (Pydantic schema from ADR-031)
+- Cross-repo link checker via GitHub MCP / API: every `<repo>#<id>` resolves
+- Registry generator: emits `registry/registry.json` and `registry.md`
+- DAG validator on `supersedes:` and `blocks:` (no cycles)
+- GitHub Action wiring: warn-only mode, hard-fail flip after day 30
+- Tests: `boundary | unit` for the validator; `behavioral | property` for the DAG check
+
+**[engine-002] INVENTORY auto-regenerated — Proposed — v1.0 M1**
+- Hand-edits to `docs/INVENTORY-ADRS-SPECS.md` fail CI once tooling lands
+- Blocked-by: `engine-001`
+
+**[engine-003] Front-matter on existing engine ADRs — Accepted; gradual — v1.0 M1**
+- ADRs 000–029 (30 files); renumber-on-touch per ADR-031
+- ADR-000 template regenerated to match the new schema
+
+**[engine-004] CONTRIBUTING.md and convention docs — Proposed — v1.0 M1**
+- Author-facing summary of ADR-031 / 032 / 001
+- Linked from product repos' READMEs
+
+### Templates (M2 — weeks 2–6)
+
+**[engine-010] Copier template `single-tenant-multi-user` — Accepted; `gap-impl` — v1.0 M2**
+- Knobs: `users_max`, `auth_backend`, `channels`, `host_target`. Round-trip vs `Project_mAIstro`
+
+**[engine-011] Copier template `autonoetic` — Accepted; `gap-impl` — v1.0 M2**
+- Knobs: `awareness_loop_hz`, `self_model`, `memory_consolidator`, `dossier_store`. Round-trip vs `AgentTuring`
+
+**[engine-012] Copier template `multi-tenant` — Accepted; `gap-impl` — v1.0 M2**
+- Knobs: `tenants_max`, `policy_engine`, `deploy_target`, `compliance_pack`. Round-trip vs `stronghold`
+
+**[engine-013] Two-stream release pipeline — Proposed — v1.0 M2**
+- `pkg/v*` + `template/v*` tags. Blocked-by 010/011/012
+
+### Drift closure (M3 — weeks 3–7)
+
+**[engine-020] K8S-* ADR migration AT → stronghold (coordinator) — Accepted; `gap-impl` — v1.0 M3**
+- 31 records leave AgentTuring, arrive renumbered in stronghold
+- Catalog ones (K8S-021/022/023/027) gain `substrate: [engine#ADR-006/009]`
+- Coordinated with `[turing-042]` and `[sh-020]`
+
+**[engine-021] Memory spec dedup (coordinator) — Accepted; `gap-impl` — v1.0 M3**
+- Engine ADR-011…017 stay canonical; product specs become `Substrate:`-cited
+- Coordinated with `[turing-091]` and `[maistro-091]`
+
+**[engine-022] Catalog spec dedup (coordinator) — Accepted; `gap-impl` — v1.0 M3**
+- Engine simple form per `[engine#ADR-006/009]`; stronghold owns multi-tenant variant per `[engine#ADR-035]`
+- Coordinated with `[maistro-092]`
+
+### Substrate code parity (M4 — weeks 4–9)
+
+**[engine-030] Ontology Semantic facet — Accepted; `gap-impl` — v1.0 M4**
+- Per `[engine#ADR-036]`. Implements `OntologyEntity`, `Ontology` protocol, registry, persistence
+- v1.0 ships Semantic only; Kinetic + Dynamic deferred to v2.0
+- Memory record gains optional `entity_id: UUID | None` field
+
+**[engine-031] Observability primitives — Accepted; `gap-impl` — v1.0 M4**
+- Per `[engine#ADR-037]`. 12 spans, 6 metrics, 5 event topics; sampling configurable per service-key
+
+**[engine-032] Reliability primitives — Accepted; `gap-impl` — v1.0 M4**
+- Per `[engine#ADR-038]`. retry / circuit-breaker / fallback / SLO / healthchecks
+- Hypothesis property test on circuit-breaker state machine
+
+### Contracts (M5 — weeks 6–12)
+
+**[engine-040] Pydantic boundary contracts on all public types — Proposed — v1.0 M5**
+- ≥95% mutation kill rate at v1.0
+
+**[engine-041] Hypothesis property tests on accepted behavioral ADRs — Proposed — v1.0 M5**
+- Adopt stronghold's `Spec` type pattern
+- ≥80% kill rate
+
+**[engine-042] Pact-style contracts on A2A + MCP edges — Proposed — v1.0 M5**
+- ≥75% kill rate. Tooling choice deferred to `engine-080`
+
+**[engine-043] Mutation-testing CI wiring — Proposed — v1.0 M5**
+- Adopt stronghold's `mutmut` config; nightly + on-`main`-merge
+
+### v1.1–v2.0 (engine)
+
+**[engine-050] Cross-product agent portability proof — Proposed — v1.1**
+- mAIstro → stronghold tenant catalog without recoding
+
+**[engine-051] Forge iteration loop primitive — Proposed — v1.1**
+
+**[engine-052] Compliance gap audit on accepted ADRs — Proposed — v1.1**
+
+**[engine-060] Memory v2 (if surfaced) — Proposed — v1.2**
+
+**[engine-061] DSPy-style task signatures evaluation — Proposed — v1.2**
+- Driver: `turing#epic-07`
+
+**[engine-062] Mid-session model switching primitive — Proposed — v1.2**
+- Driver: `turing#epic-10`
+
+**[engine-070] Ontology Kinetic facet — Proposed — v2.0**
+
+**[engine-071] Ontology Dynamic facet — Proposed — v2.0**
+
+**[engine-072] Cross-tenant ontology sharing primitive — Proposed — v2.0**
+
+**[engine-073] Tournament-based agent evolution wired to production routing — Proposed — v2.0**
+
+### Discovered gaps (engine)
+
+**[engine-080] Pact tooling choice — Proposed**
+- `pact-python` vs hand-rolled — separate ADR
+
+**[engine-081] Mutation-testing exclusion list per repo — Proposed**
+
+**[engine-082] Backup / export semantics for memory — Proposed**
+- Out of scope of ADR-034
+
+**[engine-083] Disaster-recovery / backup-restore primitives — Proposed**
+- Out of scope of ADR-038; stronghold v1.x will need
+
+**[engine-084] Chaos-engineering harness — Proposed**
+- Out of scope of ADR-038; would feed `[sh-040]` red-team CI
+
+**[engine-085] Trace export to long-term storage — Proposed**
+- Out of scope of ADR-037; relevant for compliance evidence retention
+
+---
+
+## `Project_mAIstro` items
+
+### v1.0 — multi-user with hard isolation + setup wizard
+
+**[maistro-001] Setup wizard — Proposed — v1.0**
+- Spec: `S-139`. Critical path. Acceptance: a new household completes setup in < 30 min
+
+**[maistro-002] Per-user memory isolation — Proposed — v1.0**
+- Property test: cross-user retrieval is structurally impossible
+
+**[maistro-003] Multi-user auth (Keycloak / JWT) — Proposed — v1.0**
+- Specs: `S-018`, `S-019`, `S-024`
+
+**[maistro-004] Native install + Podman + systemd — Proposed — v1.0**
+- Specs: `S-147`, `S-148`
+
+**[maistro-005] Tailscale-native networking — Proposed — v1.0**
+- Spec: `S-153`
+
+**[maistro-006] Setup-wizard property test — Proposed — v1.0**
+
+**[maistro-007] Per-user isolation property test — Proposed — v1.0**
+
+### Documentation hygiene (parallel)
+
+**[maistro-090] Front-matter on mAIstro specs — Proposed; `gap-spec` — v1.0 (warn-only)**
+- 91 specs; renumber-on-touch (`S-NNN` → `SPEC-NNN`)
+
+**[maistro-091] Memory specs `Substrate:` recast — Proposed; `gap-impl` — v1.0 M3**
+- `S-008` → `[engine#ADR-018]` · `S-009` → `[engine#ADR-016]` · `S-032` → `[engine#ADR-016]` · `S-033` → `[engine#ADR-017]`
+
+**[maistro-092] Catalog specs `Substrate:` recast — Proposed; `gap-impl` — v1.0 M3**
+- `S-005` → `[engine#ADR-009]` · `S-138` → `[engine#ADR-005]` `[engine#ADR-006]` `[engine#ADR-009]`
+
+**[maistro-095] Copier bootstrap — Proposed; `gap-impl` — v1.0 M2**
+- Round-trip into `engine/templates/single-tenant-multi-user/`
+
+### v1.1–v2.0 (mAIstro)
+
+**[maistro-100] Voice + email + Alexa channels — Proposed — v1.1**
+- Specs: `S-041`, `S-042`, `S-043`, `S-103`, `S-104`
+
+**[maistro-101] Hardware-signing integration — Proposed — v1.1**
+- Spec: `S-150`. Substrate: `[engine#ADR-022]`
+
+**[maistro-102] Internal trust root — Proposed — v1.1**
+- Spec: `S-155`. Substrate: `[engine#ADR-026]`
+
+**[maistro-103] DID/VC agent identity — Proposed — v1.1**
+- Spec: `S-152`. Substrate: `[engine#ADR-024]`
+
+**[maistro-200] Hyperagent graph runtime — Proposed — v1.2**
+- Spec: `S-145`
+
+**[maistro-201] Node-graph designer (low-code) — Proposed — v1.2**
+- Spec: `S-159`. Closest analogue to Palantir AIP "Workshop"
+
+**[maistro-202] Human-as-node HITL primitive — Proposed — v1.2**
+- Spec: `S-158`
+
+**[maistro-300] Cross-self portability for households — Proposed — v2.0**
+- If `[turing-080]` substrates cleanly
+
+---
+
+## `AgentTuring` items
+
+Full v1.0 detail in [`AgentTuring/ROADMAP-v1.0.md`](https://github.com/BlakeMatthews-dev/AgentTuring/blob/main/ROADMAP-v1.0.md).
+
+### v1.0 — measurable autonoesis
+
+**[turing-001] HEXACO-24 + weekly retest — Proposed; `gap-impl` — v1.0 M1**
+- Drift bound ≤ 0.05 L₂ weekly under no-stress conditions; first month calibrates
 
 **[turing-002] Mood vector with decay + bounded delta — Proposed; `gap-impl` — v1.0 M1**
-- Mood as a typed vector (e.g. PAD or HEXACO-aligned)
-- Decay curve (configurable) + bounded delta per hour
-- Reinforcement on outcome events
-- No NaN, no unbounded values — enforced at the boundary
 
 **[turing-003] Drive store with reinforcement and decay — Proposed; `gap-impl` — v1.0 M1**
-- Drives = passions / hobbies / interests / skills / preferences
-- Each has a decay curve and reinforcement on activation
-- Persistence via engine memory protocols
 
 **[turing-004] `SelfModel`, `Mood`, `Drive` ontology registration — Proposed; `gap-impl` — v1.0 M1**
-- Register at boot via the engine Ontology API (`engine#engine-030`)
-- Memory records carry `entity_id` references to the registered self
-- Blocked-by: `[engine#engine-030]`
-
-### M2 — Episodic memory + provenance
+- Blocked-by: `[engine-030]`
 
 **[turing-010] 7-tier memory implementation — Proposed; `gap-impl` — v1.0 M2**
-- Tiers: OBSERVATION → HYPOTHESIS → OPINION → LESSON → REGRET → AFFIRMATION → WISDOM
-- Each tier has weight bounds + decay curve
-- Substrate: `[engine#ADR-016]` episodic-store, `[engine#ADR-017]` outcome-store
+- Substrate: `[engine#ADR-016]`, `[engine#ADR-017]`
 
-**[turing-011] Weight floors for REGRET (≥0.6) and WISDOM (≥0.9) — Proposed; `gap-impl` — v1.0 M2**
-- Structurally unforgettable: clamp on every operation that would lower the weight
-- Tested by `turing-034` memory floor preservation
+**[turing-011] Weight floors REGRET (≥0.6) WISDOM (≥0.9) — Proposed; `gap-impl` — v1.0 M2**
 
 **[turing-012] Activation graph with self-authored edges — Proposed; `gap-impl` — v1.0 M2**
-- The self authors edges between memories and drives
-- Edge weights influence retrieval ordering
-- Persisted as ontology relationships
 
 **[turing-013] Todo → episode provenance enforcement — Proposed; `gap-impl` — v1.0 M2**
-- Every self-authored todo points to an episodic memory of tier LESSON+
-- The provenance link is required by the data model (Pydantic non-empty validator)
-- Tested by `turing-032` decision provenance
 
-### M3 — Self-talk loop
-
-**[turing-020] Continuous self-talk loop — Accepted (spec exists); `gap-impl` — v1.0 M3**
-- Spec: `specs/turing-self-talk-loop.yaml`
-- Runs without human input; idle-aware (downshifts during high human load)
-- Emits trace per loop turn (per `engine#ADR-037`)
+**[turing-020] Continuous self-talk loop — Accepted (spec); `gap-impl` — v1.0 M3**
 
 **[turing-021] Awareness loop hz tunable — Proposed — v1.0 M3**
-- Knob in Copier template (`engine#engine-011`)
-- Default proposed at 1Hz; tunable up to the underlying Reactor (1000Hz upper bound)
-- Lower hz reduces compute cost; higher hz increases responsiveness
+- Copier knob in `[engine-011]`
 
-**[turing-022] Memory consolidation job at idle — Accepted (spec exists); `gap-impl` — v1.0 M3**
-- Spec: `specs/turing-memory-consolidator.yaml`
-- Runs during idle windows; promotes LESSON → WISDOM on reinforcement count
-- Substrate: `[engine#ADR-016]`, `[engine#ADR-017]` — to be recast as `Substrate:` cross-refs (see `turing-091`)
+**[turing-022] Memory consolidation at idle — Accepted (spec); `gap-impl` — v1.0 M3**
 
-**[turing-023] Dossier generation — Accepted (spec exists); `gap-impl` — v1.0 M3**
-- Spec: `specs/turing-dossier.yaml`
-- The dossier is the autonoetic UX over episodic memory — "who am I, what do I know, what have I done"
-- Substrate: `[engine#ADR-016]` (recast pending in `turing-091`)
+**[turing-023] Dossier generation — Accepted (spec); `gap-impl` — v1.0 M3**
 
-### M4 — Self-consistency property tests
+**[turing-030…034] Five property tests — Proposed — v1.0 M4**
+- Identity continuity, narrative consistency, decision provenance, mood plausibility, memory floor preservation
 
-**[turing-030] Identity continuity property test — Proposed — v1.0 M4**
-- See [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) §1 for the contract
-- Hypothesis-driven; runs against any selfmodel snapshot pair within a run
-
-**[turing-031] Narrative consistency property test — Proposed — v1.0 M4**
-- See [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) §2
-
-**[turing-032] Decision provenance property test — Proposed — v1.0 M4**
-- See [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) §3
-
-**[turing-033] Mood plausibility property test — Proposed — v1.0 M4**
-- See [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) §4
-
-**[turing-034] Memory floor preservation property test — Proposed — v1.0 M4**
-- See [`ROADMAP-v1.0.md`](ROADMAP-v1.0.md) §5
-
-**[turing-035] 30-day staging run with all five tests asserted — Proposed — v1.0 M4**
-- The v1.0 acceptance gate; failure is a hard fail
-- Depends on `[engine#engine-032]` reliability primitives so the run itself doesn't crash
-
-### M5 — Polish + bootstrap
+**[turing-035] 30-day staging run — Proposed — v1.0 M4 (acceptance gate)**
+- Depends on `[engine-032]` reliability primitives
 
 **[turing-040] Reading-order docs aligned with template — Proposed — v1.0 M5**
-- Today: `research/project-turing/DESIGN.md` → `autonoetic-self.md` → `specs/` → `sketches/`
-- Realign so the order matches the Copier template's generated layout
 
 **[turing-041] Strip Stronghold-only content — Proposed; `gap-impl` — v1.0 M5**
-- `ARCHITECTURE.md` (60KB) — review and excise multi-tenant, K8s, enterprise-governance content
-- `BACKLOG.md` — already replaced by this file
-- `ROADMAP.md` — already replaced
-- `src/` — audit for Stronghold-only modules; either remove or move to stronghold
-- Coordinated with `[sh#sh-021]` Stronghold-side absorbs anything missing
+- Coordinated with `[sh-021]`
 
-**[turing-042] Migrate 31 `ADR-K8S-*` records out of this repo — Accepted; `gap-impl` — v1.0 M5**
-- Per `[engine#ADR-030]` §4; destination is stronghold
-- Coordinated with `[sh#sh-020]`
-- Leaves AgentTuring's `docs/adr/` autonoetic-only
+**[turing-042] Migrate K8S-* records out — Accepted; `gap-impl` — v1.0 M5**
+- Side of `[engine-020]`. Coordinated with `[sh-020]`
 
-**[turing-043] Bootstrap into `engine/templates/autonoetic/` — Proposed; `gap-impl` — v1.0 M5**
-- Round-trip via `copier copy` from a fresh dir
-- Diff vs current repo → close the diff over 1–2 PRs
-- From there, `copier update` is the canonical path
-- Blocked-by: `[engine#engine-011]`
+**[turing-043] Bootstrap into autonoetic Copier template — Proposed; `gap-impl` — v1.0 M5**
+- Blocked-by: `[engine-011]`
 
-## Documentation hygiene (parallel to v1.0)
+### Documentation hygiene (Turing)
 
-**[turing-090] Front-matter on Turing specs — Proposed; `gap-spec` — v1.0 (warn-only window)**
-- 22 top-level specs in `specs/`
-- ~70 nested epic stories in `docs/specs/`
-- Per `[engine#ADR-031]` warn-only 30 days, then hard CI; renumber-on-touch (`S-NNN` → `SPEC-NNN` only when touched)
+**[turing-090] Front-matter on Turing specs — Proposed; `gap-spec` — v1.0 (warn-only)**
+- 22 top-level + ~70 nested epic stories
 
 **[turing-091] Memory specs `Substrate:` recast — Accepted; `gap-impl` — v1.0 M3**
-- `turing-dossier.yaml` → `substrate: [maistro-engine#ADR-016]`
-- `turing-memory-consolidator.yaml` → `substrate: [maistro-engine#ADR-016, maistro-engine#ADR-017]`
-- `turing-notebook-live-vault.yaml` → `substrate: [maistro-engine#ADR-011]`
-- `turing-obsidian-store.yaml` → `substrate: [maistro-engine#ADR-014]`
-- `epic-12-memory-v2` (stub) → promote to engine ADR if it changes architecture, else close as duplicate
-- See `[engine#engine-021]`
+- `turing-dossier.yaml` → `[engine#ADR-016]`
+- `turing-memory-consolidator.yaml` → `[engine#ADR-016, engine#ADR-017]`
+- `turing-notebook-live-vault.yaml` → `[engine#ADR-011]`
+- `turing-obsidian-store.yaml` → `[engine#ADR-014]`
+- `epic-12-memory-v2` (stub) → promote to engine ADR or close as duplicate
 
 **[turing-092] Project Turing research consolidation — Proposed — v1.0**
-- Today: research lives in `research/project-turing/`
-- Decide: stays as research-track-then-promote, or becomes the canonical AgentTuring source
-- Likely the latter post-v1.0; for now, both paths coexist
 
-## v1.1 — the autonoetic stack hardens
+**[turing-095] Adopt contract markers — Proposed — v1.0 M5**
+
+### v1.1–v2.0 (Turing)
 
 **[turing-050] Lineage queries — Proposed — v1.1**
-- The Conduit can answer "what did you used to think about X?"
-- Snapshots of self-model + drives indexed temporally
 
 **[turing-051] Dream loop — Proposed — v1.1**
-- Offline replay + consolidation
-- May port `Project_mAIstro#S-025 dream-loop` if that spec actually fits autonoetic (per ADR-030 confirmation needed)
 
 **[turing-052] Phantom execution — Proposed — v1.1**
-- The self can simulate a route without committing
-- "What would I do?" as a first-class operation
 
-**[turing-053] Adversarial hardening of the self-model — Proposed — v1.1**
-- Probe the self-model for inconsistency or drift attacks
-- Substrate-agnostic; uses `[engine#engine-038]` chaos primitives if shipped
-
-## v1.2 — RASO inner loop formalised
+**[turing-053] Adversarial hardening of self-model — Proposed — v1.1**
+- Uses `[engine-084]` chaos primitives if shipped
 
 **[turing-060] `epic-13-hyperagents-meta-level` formalised — Proposed — v1.2**
-- Today the spec is open-ended; v1.2 makes it Turing-specific concrete
 
 **[turing-061] RASO inner cycle wired to self-talk — Proposed — v1.2**
-- Auditor → Mason → extract → store → track
-- Feeds back into the self-talk loop, not into production routing
 
 **[turing-062] Tournament evolution scaffolding (internal-only) — Proposed — v1.2**
-- Today scaffolded; v1.2 wires to internal-only routing for self-improvement
-- Production routing in stronghold is a separate v2.0 item there, not in Turing
 
-## v1.3 — RASO meta-agent
-
-**[turing-070] Meta-agent that modifies activation graph structure — Proposed — v1.3**
-- The self-modifying graph is the v1.3 thesis test
-- Modifications must pass the v1.0 property tests; failures are rejected
+**[turing-070] Meta-agent that modifies activation graph — Proposed — v1.3**
 
 **[turing-071] Parameter-sensitivity learner — Proposed — v1.3**
-- Which knobs to turn by inches, which by leaps
 
 **[turing-072] Self-modification gate — Proposed — v1.3**
-- The v1.0 property test suite re-runs after every meta-agent edit
-- A failure rejects the edit; the meta-agent learns from rejection
-
-## v2.0 — cross-self portability
 
 **[turing-080] Self-model export / import — Proposed — v2.0**
-- Export the self-model as a serialisable artifact
-- Import into a fresh Conduit; the imported self answers consistency tests as the same self
-- This is the strongest test of autonoesis: identity survives the substrate
 
 **[turing-081] Long-horizon recall with confidence calibration — Proposed — v2.0**
-- "Do you remember the day in M2 when X?" returns a confidence level alongside the answer
-- Confidence is calibrated against retrieval certainty + tier weight
 
 **[turing-082] Synthesised mood + drives from imported episodic record — Proposed — v2.0**
-- If a self is imported with no live mood, it can be synthesised from the episodic stream
-- The synthesis must be plausible: tested against `turing-033`-equivalent
 
 **[turing-083] Confidence-calibrated routing — Proposed — v2.0**
-- Classifier uncertainty → model tier
-- Substrate piece if it generalises (`[engine#engine-NNN]` would be opened)
 
-## Discovered gaps (not yet milestoned)
+### Discovered gaps (Turing)
 
 **[turing-100] HEXACO drift bound calibration — Proposed — v1.0 M1**
-- The 0.05 L₂ weekly bound is a guess. First weekly re-tests calibrate it.
-- If real drift exceeds the bound under no-stress, the bound is wrong.
+- The 0.05 number is a guess; first weekly re-tests calibrate
 
 **[turing-101] Narrative recall idiom decision — Proposed — v1.0 M4**
-- LLMs reconstruct, they don't replay
-- The narrative-consistency test asserts agreement on actors/outcome/attribution; phrasing is not gated
-- If too lax in M4 staging, tighten to assert key claims structurally
 
 **[turing-102] Sleep / off-hours behavior — Proposed — v1.x**
-- Does Turing sleep? If so, what does that mean for awareness loop hz, mood, dream-loop?
-- Decision pending a v1.0 staging observation
 
-## Items deferred / abandoned
+### Items deferred / abandoned (Turing)
 
-**[turing-200] Production deployment story — Abandoned**
-- AgentTuring is an experimental product. Production-readiness is explicitly out of scope per `[engine#ADR-030]`. Multi-tenant production-grade deployment is `stronghold`'s job; if findings here ever land downstream, they get redesigned for multi-tenancy first.
+**[turing-200] Production deployment — Abandoned**
+- Turing is experimental; production is `stronghold`'s job
 
 **[turing-201] Multi-tenant Turing — Abandoned**
-- Structurally incompatible with the autonoetic posture (one global self).
+- Structurally incompatible with autonoetic posture
+
+---
+
+## `stronghold` items
+
+Full v1.0 detail in [`stronghold/ROADMAP-v1.0.md`](https://github.com/agent-stronghold/stronghold/blob/main/ROADMAP-v1.0.md).
+
+### v1.0 — compliance-first
+
+**[sh-001] Multi-tenant catalog wrapper — Proposed; `gap-impl` — v1.0 W1**
+- Wraps engine simple form per `[engine#ADR-035]`. Tenant-scoped namespacing, audit on every mutation
+
+**[sh-002] Tenant-scoped namespacing — Proposed — v1.0 W1**
+- Agents/skills/tools/recipes/MCP
+
+**[sh-003] Cross-tenant catalog import (with consent) — Proposed — v1.0 W1**
+- OAuth-style consent; revocable
+
+**[sh-010] OPA / Rego policy adapter — Proposed; `gap-impl` — v1.0 W2**
+- Hot-reload, < 1ms p99 at 1000 RPS
+
+**[sh-011] Cedar policy adapter — Proposed; `gap-impl` — v1.0 W2**
+
+**[sh-012] Sentinel policy bridge — Proposed — v1.0 W2**
+
+**[sh-020] Receive K8S-* records (renumbered, with substrate refs) — Accepted; `gap-impl` — v1.0 W3**
+
+**[sh-021] Absorb stronghold-only content from AgentTuring strip — Proposed — v1.0 W3**
+- Coordinate with `[turing-041]`
+
+**[sh-030] COMPLIANCE.md OWASP Agentic Top 10 — Proposed; `gap-impl` — v1.0 W4**
+- Module + test citations per control; gaps honest
+
+**[sh-031] COMPLIANCE.md NIST AI RMF stub — Proposed — v1.0 W4**
+
+**[sh-032] COMPLIANCE.md EU AI Act stub — Proposed — v1.0 W4**
+- Articles 9–15, 17, 26
+
+**[sh-040] Two-tenant red-team CI — Proposed; `gap-impl` — v1.0 W5**
+- Property tests for isolation invariants; cross-tenant probe gen; ±5ms timing tolerance
+
+**[sh-050] On-prem (OKD) + cloud (AKS) parity — Proposed; `gap-impl` — v1.0 W6**
+- Same Helm + image set; acceptance suite runs on both in CI
+
+**[sh-060] Append-only audit chain — Proposed; `gap-impl` — v1.0 W7**
+- Hash-chained signing; tamper-detection test; indefinite retention
+
+**[sh-070] v1.0 acceptance suite green — Proposed — v1.0 W8**
+
+**[sh-080] Bootstrap into multi-tenant Copier template — Proposed; `gap-impl` — v1.0 W8**
+- Blocked-by: `[engine-012]`
+
+### Documentation hygiene (Stronghold)
+
+**[sh-090] Front-matter on Stronghold specs — Proposed; `gap-spec` — v1.0 (warn-only)**
+
+**[sh-095] Adopt contract markers — Proposed — v1.0 M5**
+
+### v1.1–v2.0 (Stronghold)
+
+**[sh-100] Trust-tier auto-promotion gates — Proposed — v1.1**
+
+**[sh-101] Forge iteration loop (stronghold side) — Proposed — v1.1**
+- Wires `[engine-051]`
+
+**[sh-102] Tournament evolution wired to internal-only routing — Proposed — v1.1**
+
+**[sh-200] Forge test→iterate loop — Proposed — v1.2**
+
+**[sh-201] Memory decay function in learnings — Proposed — v1.2**
+
+**[sh-300] Agent marketplace — Proposed — v1.3**
+
+**[sh-301] Multi-region failover — Proposed — v1.3**
+
+**[sh-400] SOC 2 Type II audit — Proposed — v2.0**
+
+**[sh-401] ISO 27001 readiness — Proposed — v2.0**
+
+**[sh-402] Sectoral regulators (HIPAA, FedRAMP) — Proposed — v2.0**
+
+### Discovered gaps (Stronghold)
+
+**[sh-500] Policy evaluation latency under load — Proposed — v1.0 W2**
+- OPA at 1000 RPS p99 < 1ms tight; fallback is in-process Sentinel + OPA tier-2
+
+**[sh-501] K8S-* migration churn — Proposed — v1.0 W3**
+- 31 ADRs to relocate, renumber, front-matter; bulk migration script is the path
+
+**[sh-502] Cross-tenant catalog consent flow design — Proposed — v1.0 W1**
+- No prior art exactly fits
+
+**[sh-503] OWASP Agentic Top 10 evidence completeness — Proposed — v1.0 W4**
+- Honest gap reporting > overclaim
+
+---
 
 ## Maintenance
 
-- New items get appended; status changes happen in-place.
+- This file is **identical across all four repos**. Any edit lands in all four.
 - IDs are stable. Items never get renumbered.
 - When an item is shipped, mark `Implemented` and link the PR.
 - When an item is no longer relevant, mark `Abandoned` with a one-line reason. Don't delete.
-- Once registry CI lands (`[engine#engine-001]`), this BACKLOG is regenerated from front-matter; hand-edits during the warn window are fine.
+- Once `engine-001` (registry CI) ships, this BACKLOG is regenerated from front-matter; hand-edits then fail CI.
+- Per-product `ROADMAP-v1.0.md` files contain v1.0 acceptance test detail (workstreams, property-test contracts) that doesn't duplicate here.

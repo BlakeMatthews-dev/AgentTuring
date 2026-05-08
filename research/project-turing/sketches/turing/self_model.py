@@ -47,6 +47,11 @@ class SkillKind(StrEnum):
     HABIT = "habit"
     SOCIAL = "social"
     CREATIVE = "creative"
+    CODING = "coding"
+    WRITING = "writing"
+    ANALYSIS = "analysis"
+    CURATION = "curation"
+    COMMUNICATION = "communication"
 
 
 class PreferenceKind(StrEnum):
@@ -92,15 +97,6 @@ FACET_TO_TRAIT: dict[str, Trait] = {f: t for t, f in ALL_FACETS}
 def facet_node_id(trait: Trait, facet: str) -> str:
     """Canonical node_id for a personality facet row."""
     return f"facet:{trait.value}.{facet}"
-
-
-# Per-kind default decay rates (per spec 24 AC-24.5). Per-day.
-DEFAULT_DECAY_RATES: dict[SkillKind, float] = {
-    SkillKind.INTELLECTUAL: 0.0005,
-    SkillKind.PHYSICAL: 0.005,
-    SkillKind.HABIT: 0.002,
-    SkillKind.SOCIAL: 0.001,
-}
 
 
 # ---------------------------------------------------------------- helpers ----
@@ -254,23 +250,20 @@ class Skill:
     name: str
     kind: SkillKind
     stored_level: float
-    decay_rate_per_day: float
     last_practiced_at: datetime
+    best_version: int = 0
+    active_coaching: str | None = None
     created_at: datetime = field(default_factory=_now)
     updated_at: datetime = field(default_factory=_now)
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.stored_level <= 1.0:
             raise ValueError(f"stored_level out of range: {self.stored_level}")
-        if self.decay_rate_per_day <= 0.0:
-            raise ValueError(f"decay_rate_per_day must be positive, got {self.decay_rate_per_day}")
 
 
 def current_level(skill: Skill, at: datetime) -> float:
-    """Spec 24 §24.2: `stored_level * exp(-rate * days_since_practice)`, clamped [0, 1]."""
-    days = max(0.0, (at - skill.last_practiced_at).total_seconds() / 86400.0)
-    raw = skill.stored_level * math.exp(-skill.decay_rate_per_day * days)
-    return max(0.0, min(1.0, raw))
+    """The skill's stored level. No decay — agents don't forget."""
+    return skill.stored_level
 
 
 @dataclass

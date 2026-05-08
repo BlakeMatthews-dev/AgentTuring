@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS episodic_memory (
     deleted                INTEGER NOT NULL DEFAULT 0,
     created_at             TEXT NOT NULL,
     last_accessed_at       TEXT NOT NULL,
-    context                TEXT
+    context                TEXT,
+    embedding              BLOB
 );
 
 CREATE INDEX IF NOT EXISTS idx_episodic_self_tier
@@ -106,7 +107,10 @@ CREATE TABLE IF NOT EXISTS self_identity (
     self_id        TEXT PRIMARY KEY,
     created_at     TEXT NOT NULL,
     archived_at    TEXT,
-    archive_reason TEXT
+    archive_reason TEXT,
+    display_name   TEXT,
+    named_at       TEXT,
+    naming_source  TEXT
 );
 
 
@@ -139,6 +143,20 @@ CREATE TABLE IF NOT EXISTS voice_section (
 );
 
 
+-- RSS seen items: O(1) dedup guard that survives restarts.
+-- Keyed on (self_id, feed_url, item_id); first_seen_at is informational only.
+CREATE TABLE IF NOT EXISTS rss_seen_item (
+    self_id      TEXT NOT NULL,
+    feed_url     TEXT NOT NULL,
+    item_id      TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    PRIMARY KEY (self_id, feed_url, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rss_seen_self_feed
+    ON rss_seen_item (self_id, feed_url);
+
+
 -- Conversation turns: per-session user/assistant history for in-session
 -- context retrieval. Embeddings populated lazily by the retrieval layer.
 CREATE TABLE IF NOT EXISTS conversation_turn (
@@ -148,7 +166,8 @@ CREATE TABLE IF NOT EXISTS conversation_turn (
     role            TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     content         TEXT NOT NULL,
     created_at      TEXT NOT NULL,
-    embedding       BLOB
+    embedding       BLOB,
+    chat_user       TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_conversation_turn_convo
@@ -278,10 +297,11 @@ CREATE TABLE IF NOT EXISTS self_skills (
     node_id              TEXT PRIMARY KEY,
     self_id              TEXT NOT NULL,
     name                 TEXT NOT NULL,
-    kind                 TEXT NOT NULL CHECK (kind IN ('intellectual', 'physical', 'habit', 'social', 'creative')),
+    kind                 TEXT NOT NULL,
     stored_level         REAL NOT NULL CHECK (stored_level BETWEEN 0.0 AND 1.0),
-    decay_rate_per_day   REAL NOT NULL CHECK (decay_rate_per_day > 0.0),
+    best_version         INTEGER NOT NULL DEFAULT 0,
     last_practiced_at    TEXT NOT NULL,
+    active_coaching      TEXT,
     practice_count       INTEGER NOT NULL DEFAULT 0,
     created_at           TEXT NOT NULL,
     updated_at           TEXT NOT NULL,
@@ -497,16 +517,42 @@ CREATE INDEX IF NOT EXISTS idx_self_concepts_self
     ON self_concepts (self_id, importance DESC);
 
 
-CREATE TABLE IF NOT EXISTS self_skill_attempts (
-    node_id         TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS self_skill_artifacts (
+    artifact_id     TEXT PRIMARY KEY,
     self_id         TEXT NOT NULL,
     skill_id        TEXT NOT NULL,
-    context         TEXT NOT NULL,
-    outcome         TEXT NOT NULL CHECK (outcome IN ('success', 'partial', 'fail')),
-    reflection      TEXT NOT NULL,
-    learned_at      TEXT NOT NULL,
+    version         INTEGER NOT NULL,
+    artifact_text   TEXT NOT NULL,
+    score           REAL NOT NULL CHECK (score BETWEEN 0.0 AND 1.0),
+    judge_notes     TEXT NOT NULL,
+    coaching        TEXT,
     created_at      TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_skill_attempts_skill
-    ON self_skill_attempts (skill_id, learned_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skill_artifacts_skill
+    ON self_skill_artifacts (skill_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS self_producer_prompts (
+    prompt_id TEXT PRIMARY KEY,
+    self_id TEXT NOT NULL,
+    producer TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    times_used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS self_name_proposals (
+    proposal_id   TEXT PRIMARY KEY,
+    self_id       TEXT NOT NULL,
+    proposed_name TEXT NOT NULL,
+    rationale     TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    proposed_at   TEXT NOT NULL,
+    reviewed_at   TEXT,
+    reviewed_by   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_name_proposals_self
+    ON self_name_proposals (self_id, status);

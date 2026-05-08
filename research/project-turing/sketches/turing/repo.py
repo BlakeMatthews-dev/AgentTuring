@@ -60,11 +60,92 @@ class Repo:
         with self._lock:
             self._conn.executescript(schema_path.read_text())
             self._conn.commit()
+            self._migrate_identity_columns()
 
     @staticmethod
     def _validate_table(table: str) -> None:
         if table not in _VALID_TABLES:
             raise RepoError(f"invalid table name: {table!r}")
+
+    def _migrate_identity_columns(self) -> None:
+        existing = {r[1] for r in self._conn.execute("PRAGMA table_info(self_identity)").fetchall()}
+        for col, typedef in [
+            ("display_name", "TEXT"),
+            ("named_at", "TEXT"),
+            ("naming_source", "TEXT"),
+        ]:
+            if col not in existing:
+                self._conn.execute(f"ALTER TABLE self_identity ADD COLUMN {col} {typedef}")
+        conv_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(conversation_turn)").fetchall()
+        }
+        if "chat_user" not in conv_cols:
+            self._conn.execute("ALTER TABLE conversation_turn ADD COLUMN chat_user TEXT")
+        skill_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(self_skills)").fetchall()}
+        if "decay_rate_per_day" in skill_cols:
+            self._conn.executescript("""
+                CREATE TABLE self_skills_new (
+                    node_id              TEXT PRIMARY KEY,
+                    self_id              TEXT NOT NULL,
+                    name                 TEXT NOT NULL,
+                    kind                 TEXT NOT NULL,
+                    stored_level         REAL NOT NULL CHECK (stored_level BETWEEN 0.0 AND 1.0),
+                    best_version         INTEGER NOT NULL DEFAULT 0,
+                    last_practiced_at    TEXT NOT NULL,
+                    active_coaching      TEXT,
+                    practice_count       INTEGER NOT NULL DEFAULT 0,
+                    created_at           TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL,
+                    UNIQUE (self_id, name)
+                );
+                INSERT INTO self_skills_new
+                    (node_id, self_id, name, kind, stored_level, best_version,
+                     last_practiced_at, active_coaching, practice_count,
+                     created_at, updated_at)
+                SELECT
+                    node_id, self_id, name, kind, stored_level,
+                    COALESCE(best_version, 0),
+                    last_practiced_at, active_coaching, practice_count,
+                    created_at, updated_at
+                FROM self_skills;
+                DROP TABLE self_skills;
+                ALTER TABLE self_skills_new RENAME TO self_skills;
+            """)
+        else:
+            for col, typedef in [
+                ("best_version", "INTEGER DEFAULT 0"),
+                ("active_coaching", "TEXT"),
+            ]:
+                if col not in skill_cols:
+                    self._conn.execute(f"ALTER TABLE self_skills ADD COLUMN {col} {typedef}")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS self_skill_artifacts ("
+            "artifact_id TEXT PRIMARY KEY, self_id TEXT NOT NULL, skill_id TEXT NOT NULL, "
+            "version INTEGER NOT NULL, artifact_text TEXT NOT NULL, "
+            "score REAL NOT NULL CHECK (score BETWEEN 0.0 AND 1.0), "
+            "judge_notes TEXT NOT NULL, coaching TEXT, created_at TEXT NOT NULL)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_skill_artifacts_skill "
+            "ON self_skill_artifacts (skill_id, version DESC)"
+        )
+        episodic_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(episodic_memory)").fetchall()
+        }
+        if "embedding" not in episodic_cols:
+            self._conn.execute("ALTER TABLE episodic_memory ADD COLUMN embedding BLOB")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS self_producer_prompts ("
+            "prompt_id TEXT PRIMARY KEY, self_id TEXT NOT NULL, "
+            "producer TEXT NOT NULL, prompt_text TEXT NOT NULL, "
+            "active INTEGER NOT NULL DEFAULT 1, "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_producer_prompts "
+            "ON self_producer_prompts (self_id, producer, active)"
+        )
+        self._conn.commit()
 
     # ------------------------------------------------------------------ insert
 

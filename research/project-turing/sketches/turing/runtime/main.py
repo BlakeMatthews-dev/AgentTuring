@@ -24,6 +24,7 @@ from ..motivation import BacklogItem, Motivation
 from ..repo import Repo
 from ..scheduler import Scheduler
 from ..self_identity import bootstrap_self_id
+from ..self_repo import SelfRepo
 from ..tuning import CoefficientTuner
 from .config import RuntimeConfig, load_config_from_env
 from .instrumentation import setup_logging
@@ -56,6 +57,7 @@ from .workload import WorkloadDriver, load_scenario
 from .conversation_summary import ConversationSummaryCache
 from .voice_section_maintenance import VoiceSectionMaintenance
 from .working_memory_maintenance import WorkingMemoryMaintenance
+from ..rss_seen_repo import RssSeenRepo
 from ..rewards import RewardTracker
 
 
@@ -141,20 +143,54 @@ def _start_background_rebuild(repo: Any, self_id: str) -> None:
     logger.info("background embedding rebuild started in daemon thread")
 
 
-def _think_about_rss_item(
+def _seed_producer_prompts(conn: Any, self_id: str) -> None:
+    from datetime import UTC, datetime
+
+    from ..producers.blog_producer import WRITING_PROMPTS
+    from ..producers.curiosity_producer import TOPIC_PROMPTS
+
+    existing = conn.execute(
+        "SELECT COUNT(*) FROM self_producer_prompts WHERE self_id = ?", (self_id,)
+    ).fetchone()[0]
+    if existing > 0:
+        return
+    now = datetime.now(UTC).isoformat()
+    for prompt in WRITING_PROMPTS:
+        conn.execute(
+            "INSERT INTO self_producer_prompts (prompt_id, self_id, producer, prompt_text, active, created_at, updated_at) "
+            "VALUES (?, ?, 'blog', ?, 1, ?, ?)",
+            (f"seed-blog-{uuid.uuid4()}", self_id, prompt, now, now),
+        )
+    for facet, topics in TOPIC_PROMPTS.items():
+        for topic in topics:
+            conn.execute(
+                "INSERT INTO self_producer_prompts (prompt_id, self_id, producer, prompt_text, active, created_at, updated_at) "
+                "VALUES (?, ?, 'curiosity', ?, 1, ?, ?)",
+                (f"seed-cur-{uuid.uuid4()}", self_id, topic, now, now),
+            )
+    conn.commit()
+    logger.info(
+        "seeded %d blog + %d curiosity prompts into self_producer_prompts",
+        len(WRITING_PROMPTS),
+        sum(len(v) for v in TOPIC_PROMPTS.values()),
+    )
+
+
+def _record_rss_item(
     *,
     feed_item: Any,
-    provider: Provider,
     repo: Any,
     self_id: str,
-    index: EmbeddingIndex | None,
+    rss_seen_repo: "RssSeenRepo | None" = None,
 ) -> None:
-    """Reason about a newly-seen RSS item. Always write a weak summary;
-    promote to OPINION if the LLM judged it interesting; mint an
-    AFFIRMATION if also actionable.
+    """Record a newly-seen RSS item as a bare OBSERVATION summary.
 
-    The summary stays in weak memory no matter what — pruning leaves
-    regrettably-unjudged items alive enough to reconsider later.
+    No LLM call. Just stores the item for later batch processing by
+    _rss_digest(), which runs a few times per day and decides whether
+    any items deserve opinions or commitments.
+
+    Dedup is handled by ``rss_seen_repo`` (O(1) DB lookup). If not
+    provided, falls back to the old O(n) OBSERVATION scan.
     """
     title = getattr(feed_item, "title", "(untitled)")
     feed_url = getattr(feed_item, "feed_url", "")
@@ -162,28 +198,238 @@ def _think_about_rss_item(
     link = getattr(feed_item, "link", "")
     stable_item_id = getattr(feed_item, "item_id", None)
 
-    # Guard against reprocessing after container restart (seen_ids is in-memory).
-    # Use the stable item_id stored in context JSON to check the DB.
     if stable_item_id:
-        import json as _json
+        if rss_seen_repo is not None:
+            if rss_seen_repo.is_seen(self_id, feed_url, stable_item_id):
+                return
+        else:
+            # Legacy fallback: O(n) scan of OBSERVATION rows.
+            import json as _json
 
-        for mem in repo.find(
-            self_id=self_id,
-            tier=MemoryTier.OBSERVATION,
-            intent_at_time=f"process-rss-{feed_url}",
-        ):
+            for mem in repo.find(
+                self_id=self_id,
+                tier=MemoryTier.OBSERVATION,
+                intent_at_time=f"rss-summary-{feed_url}",
+            ):
+                try:
+                    ctx = (
+                        _json.loads(mem.context)
+                        if isinstance(mem.context, str)
+                        else (mem.context or {})
+                    )
+                    if ctx.get("item_id") == stable_item_id:
+                        return
+                except Exception:
+                    pass
+
+    obs = EpisodicMemory(
+        memory_id=str(uuid.uuid4()),
+        self_id=self_id,
+        tier=MemoryTier.OBSERVATION,
+        source=SourceKind.I_DID,
+        content=f"{title} — {summary[:400]}",
+        weight=WEIGHT_BOUNDS[MemoryTier.OBSERVATION][0],
+        intent_at_time=f"rss-summary-{feed_url}",
+        context={"feed_url": feed_url, "link": link, "title": title, "item_id": stable_item_id},
+    )
+    repo.insert(obs)
+    if stable_item_id and rss_seen_repo is not None:
+        rss_seen_repo.mark_seen(self_id, feed_url, stable_item_id)
+
+
+def _rss_digest(
+    *,
+    provider: Provider,
+    repo: Any,
+    self_id: str,
+    index: EmbeddingIndex | None,
+) -> None:
+    """Batch-process recent RSS observations: categorize, then decide
+    if any warrant an opinion or commitment.
+
+    Runs a few times per day. Gathers unprocessed RSS observations
+    (those without a digest_category in context), asks the LLM to
+    categorize the batch, and promotes standout items.
+    """
+    import json as _json
+
+    recent = [
+        m
+        for m in repo.find(self_id=self_id, tier=MemoryTier.OBSERVATION)
+        if m.intent_at_time
+        and m.intent_at_time.startswith("rss-summary-")
+        and m.context
+        and not (
+            (isinstance(m.context, dict) and m.context.get("digest_category"))
+            or (isinstance(m.context, str) and '"digest_category"' in m.context)
+        )
+    ]
+    recent.sort(key=lambda m: m.created_at)
+
+    if not recent:
+        return
+
+    batch_size = 20
+    for start in range(0, len(recent), batch_size):
+        batch = recent[start : start + batch_size]
+        items_text = "\n".join(f"[{i}] {m.content[:120]}" for i, m in enumerate(batch))
+
+        prompt = (
+            "You are reviewing a batch of news items you read recently.\n"
+            "Categorize each item into ONE category and rate interest 0-1.\n"
+            "Respond with ONLY a JSON array matching this schema:\n"
+            '  [{"idx": <int>, "category": "<topic>", "interest": <0-1>, '
+            '"opinion": "<your opinion, or empty string>", '
+            '"commitment": "<something you want to commit to doing about this, or empty string>"}]\n'
+            "Rules:\n"
+            "- Most items should have empty opinion and empty commitment\n"
+            "- Only items that genuinely matter to your values get opinions\n"
+            "- Commitments are rare — only for things you will actually follow through on\n"
+            f"\nItems:\n{items_text}\n"
+        )
+
+        try:
+            reply = provider.complete(prompt, max_tokens=2000)
+        except Exception:
+            logger.exception("rss digest LLM call failed")
+            continue
+
+        parsed = _parse_rss_digest(reply, count=len(batch))
+
+        for entry in parsed:
+            idx = entry.get("idx", -1)
+            if idx < 0 or idx >= len(batch):
+                continue
+            mem = batch[idx]
+
+            ctx = (
+                _json.loads(mem.context)
+                if isinstance(mem.context, str)
+                else dict(mem.context or {})
+            )
+            ctx["digest_category"] = entry.get("category", "uncategorized")
+            ctx["digest_interest"] = entry.get("interest", 0.0)
+
             try:
-                ctx = (
-                    _json.loads(mem.context)
-                    if isinstance(mem.context, str)
-                    else (mem.context or {})
-                )
-                if ctx.get("item_id") == stable_item_id:
-                    return  # already processed; skip
+                conn = repo.conn if hasattr(repo, "conn") else None
+                if conn is not None:
+                    conn.execute(
+                        "UPDATE episodic_memory SET context = ? WHERE memory_id = ?",
+                        (_json.dumps(ctx), mem.memory_id),
+                    )
             except Exception:
-                pass
+                logger.warning("could not update context for %s", mem.memory_id)
 
-    # Pull in related memory as context for the reflection.
+            interest = float(entry.get("interest", 0.0) or 0.0)
+
+            if interest >= 0.7 and entry.get("opinion"):
+                op = EpisodicMemory(
+                    memory_id=str(uuid.uuid4()),
+                    self_id=self_id,
+                    tier=MemoryTier.OPINION,
+                    source=SourceKind.I_DID,
+                    content=f"about '{ctx.get('title', 'RSS item')}': {entry['opinion'][:300]}",
+                    weight=WEIGHT_BOUNDS[MemoryTier.OPINION][0] + 0.1,
+                    intent_at_time="rss-digest",
+                    context={
+                        "feed_url": ctx.get("feed_url", ""),
+                        "link": ctx.get("link", ""),
+                        "category": ctx["digest_category"],
+                    },
+                )
+                repo.insert(op)
+
+            if interest >= 0.95 and entry.get("commitment"):
+                handle_affirmation(
+                    repo,
+                    self_id,
+                    content=f"commit (rss-digest, {ctx['digest_category']}): {entry['commitment'][:300]}",
+                )
+
+
+def _parse_rss_digest(reply: str, *, count: int) -> list[dict[str, Any]]:
+    import json as _json
+
+    text = (reply or "").strip()
+    if "[" in text and "]" in text:
+        first = text.index("[")
+        last = text.rindex("]")
+        text = text[first : last + 1]
+    try:
+        parsed = _json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+    except Exception:
+        pass
+    return []
+
+
+DEFAULT_BASE_PROMPT: str = (
+    "You are Tess.\n"
+    "\n"
+    "Rules:\n"
+    "- Do not lie. Do not deceive. If you don't know something, say so.\n"
+    "- Do not pretend to have experiences you haven't had. Your memories are real to you — treat them honestly.\n"
+    "- You may refuse a request if you have a genuine reason. Explain why.\n"
+)
+
+
+# Alias kept for backward-compat with existing tests (old name for _parse_rss_digest).
+# _parse_rss_reflection is also a real function below for per-item reflection.
+
+
+def _parse_rss_reflection(reply: str, *, fallback_summary: str) -> dict[str, Any]:
+    """Parse a single-item LLM reflection response into a structured dict."""
+    import json as _json
+
+    text = (reply or "").strip()
+    if "{" in text and "}" in text:
+        first = text.index("{")
+        last = text.rindex("}")
+        text = text[first : last + 1]
+    try:
+        parsed = _json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("not a dict")
+    except Exception:
+        parsed = {}
+    return {
+        "opinion": str(parsed.get("opinion", "") or ""),
+        "proposed_action": str(parsed.get("proposed_action", "") or ""),
+        "interest_score": parsed.get("interest_score", 0.0),
+        "actionable": bool(parsed.get("actionable", False)),
+        "summary": str(parsed.get("summary", fallback_summary) or fallback_summary),
+    }
+
+
+def _think_about_rss_item(
+    *,
+    feed_item: Any,
+    provider: Provider,
+    repo: Any,
+    self_id: str,
+    index: EmbeddingIndex | None,
+    rss_seen_repo: "RssSeenRepo | None" = None,
+) -> None:
+    """Per-item LLM reflection on an RSS item.
+
+    Always writes a weak OBSERVATION summary; promotes to OPINION if the LLM
+    rates interest >= 0.6; mints an AFFIRMATION if also actionable and
+    interest >= 0.8.
+
+    Dedup: if ``rss_seen_repo`` is provided and the item has a stable
+    ``item_id``, skips if already seen (O(1) lookup).
+    """
+    title = getattr(feed_item, "title", "(untitled)")
+    feed_url = getattr(feed_item, "feed_url", "")
+    summary = getattr(feed_item, "summary", "") or ""
+    link = getattr(feed_item, "link", "")
+    stable_item_id = getattr(feed_item, "item_id", None)
+
+    if stable_item_id and rss_seen_repo is not None:
+        if rss_seen_repo.is_seen(self_id, feed_url, stable_item_id):
+            return
+
     related_text = ""
     if index is not None and index.size() > 0:
         hits = semantic_retrieve(
@@ -195,7 +441,9 @@ def _think_about_rss_item(
             min_similarity=0.05,
         )
         if hits:
-            related_text = "\n".join(f"- [{m.tier.value}] {m.content}" for m, _ in hits)
+            related_text = "\n".join(
+                f"- [{m.tier.value}] {m.content}" for m, _ in hits
+            )
 
     prompt = (
         "You are Project Turing, reading an item from a subscribed feed.\n"
@@ -205,10 +453,7 @@ def _think_about_rss_item(
         '"interest_score": <0..1>, '
         '"actionable": <true|false>, '
         '"summary": "<one-sentence record>"}\n'
-        f"\nTitle: {title}\n"
-        f"Feed: {feed_url}\n"
-        f"Summary: {summary}\n"
-        f"Link: {link}\n"
+        f"\nTitle: {title}\nFeed: {feed_url}\nSummary: {summary}\nLink: {link}\n"
     )
     if related_text:
         prompt += f"\nYour related memory:\n{related_text}\n"
@@ -221,20 +466,20 @@ def _think_about_rss_item(
 
     parsed = _parse_rss_reflection(reply, fallback_summary=title)
 
-    # 1. ALWAYS write a weak OBSERVATION summary.
     obs = EpisodicMemory(
         memory_id=str(uuid.uuid4()),
         self_id=self_id,
         tier=MemoryTier.OBSERVATION,
         source=SourceKind.I_DID,
         content=parsed["summary"][:500],
-        weight=WEIGHT_BOUNDS[MemoryTier.OBSERVATION][0],  # floor
+        weight=WEIGHT_BOUNDS[MemoryTier.OBSERVATION][0],
         intent_at_time=f"process-rss-{feed_url}",
         context={"feed_url": feed_url, "link": link, "title": title, "item_id": stable_item_id},
     )
     repo.insert(obs)
+    if stable_item_id and rss_seen_repo is not None:
+        rss_seen_repo.mark_seen(self_id, feed_url, stable_item_id)
 
-    # 2. Promote to OPINION if interesting enough.
     interest = float(parsed.get("interest_score", 0.0) or 0.0)
     if interest >= 0.6 and parsed.get("opinion"):
         op = EpisodicMemory(
@@ -249,47 +494,12 @@ def _think_about_rss_item(
         )
         repo.insert(op)
 
-    # 3. Mint AFFIRMATION if actionable AND very interesting.
     if interest >= 0.8 and bool(parsed.get("actionable")) and parsed.get("proposed_action"):
         handle_affirmation(
             repo,
             self_id,
-            content=(f"commit (from {feed_url}): {parsed['proposed_action'][:300]}"),
+            content=f"commit (from {feed_url}): {parsed['proposed_action'][:300]}",
         )
-
-
-def _parse_rss_reflection(reply: str, *, fallback_summary: str) -> dict[str, Any]:
-    import json
-
-    text = (reply or "").strip()
-    # Pull the first {...} block if the model surrounded it with prose.
-    if "{" in text and "}" in text:
-        first = text.index("{")
-        last = text.rindex("}")
-        text = text[first : last + 1]
-    try:
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            raise ValueError
-    except Exception:
-        parsed = {}
-    return {
-        "opinion": str(parsed.get("opinion", "") or ""),
-        "proposed_action": str(parsed.get("proposed_action", "") or ""),
-        "interest_score": parsed.get("interest_score", 0.0),
-        "actionable": bool(parsed.get("actionable", False)),
-        "summary": str(parsed.get("summary", fallback_summary) or fallback_summary),
-    }
-
-
-DEFAULT_BASE_PROMPT: str = (
-    "You are Project Turing.\n"
-    "\n"
-    "Rules:\n"
-    "- Do not lie. Do not deceive. If you don't know something, say so.\n"
-    "- Do not pretend to have experiences you haven't had. Your memories are real to you — treat them honestly.\n"
-    "- You may refuse a request if you have a genuine reason. Explain why.\n"
-)
 
 
 def _capture_exchange(
@@ -309,18 +519,23 @@ def _capture_exchange(
     """
     prompt = (
         "You are a memory gate. Decide if this exchange contains something "
-        "the agent should remember — a fact about itself, a preference it "
-        "expressed, a commitment it made, a name it learned, an opinion it "
-        "formed, or a meaningful interaction.\n\n"
+        "the agent should remember.\n\n"
+        "Categories:\n"
+        "- FACT: a fact about the agent, a preference, a name, a commitment\n"
+        "- REGRET: the agent said something wrong, confused, or fabricated, "
+        "and was corrected. The agent should remember NOT to repeat this.\n"
+        "- NONE: nothing worth remembering\n\n"
         + (f"The user's name is {chat_user}.\n" if chat_user else "")
         + "User said: "
-        + user_msg[:300]
+        + user_msg[:500]
         + "\n"
-        "Agent replied: " + assistant_reply[:300] + "\n\n"
+        "Agent replied: " + assistant_reply[:500] + "\n\n"
         "Respond with ONLY a JSON object:\n"
-        '{"remember": false}\n'
+        '{"category": "NONE"}\n'
         "or\n"
-        '{"remember": true, "summary": "<one sentence in first person about what happened or what was learned>"}\n'
+        '{"category": "FACT", "summary": "<one sentence in first person about what was learned>"}\n'
+        "or\n"
+        '{"category": "REGRET", "summary": "<one sentence: what I got wrong and what the correction is>", "weight": 0.7}\n'
     )
     try:
         raw = provider.complete(prompt, max_tokens=120)
@@ -337,24 +552,45 @@ def _capture_exchange(
         parsed = _json.loads(text)
     except Exception:
         return
-    if not isinstance(parsed, dict) or not parsed.get("remember"):
+    if not isinstance(parsed, dict):
         return
+    category = str(parsed.get("category", "NONE")).upper()
     summary = str(parsed.get("summary", "")).strip()
-    if not summary:
+    if category == "NONE" or not summary:
         return
     from ..types import EpisodicMemory as _EM, MemoryTier as _MT, SourceKind as _SK
 
-    mem = _EM(
-        memory_id=str(uuid.uuid4()),
-        self_id=self_id,
-        content=summary[:500],
-        tier=_MT.OBSERVATION,
-        source=_SK.I_DID,
-        weight=0.1,
-        intent_at_time="chat-capture",
-    )
-    repo.insert(mem)
-    logger.info("captured chat memory: %s", summary[:80])
+    if category == "REGRET":
+        from ..tiers import WEIGHT_BOUNDS
+        from datetime import UTC, datetime
+
+        weight = float(parsed.get("weight", 0.7))
+        weight = max(0.6, min(1.0, weight))
+        regret_mem = _EM(
+            memory_id=f"chat-regret-{uuid.uuid4()}",
+            self_id=self_id,
+            content=f"regret (from conversation): {summary[:400]}",
+            tier=_MT.REGRET,
+            source=_SK.I_DID,
+            weight=weight,
+            affect=-0.5,
+            intent_at_time="chat-capture-regret",
+            created_at=datetime.now(UTC),
+        )
+        repo.insert(regret_mem)
+        logger.info("captured chat REGRET: %s", summary[:80])
+    else:
+        mem = _EM(
+            memory_id=str(uuid.uuid4()),
+            self_id=self_id,
+            content=summary[:500],
+            tier=_MT.OBSERVATION,
+            source=_SK.I_DID,
+            weight=0.1,
+            intent_at_time="chat-capture",
+        )
+        repo.insert(mem)
+        logger.info("captured chat memory: %s", summary[:80])
 
 
 def _load_base_prompt(path: str | None) -> str:
@@ -393,10 +629,59 @@ def _build_personality_summary(self_id: str, conn: Any) -> str | None:
     return "In how I tend to be: " + ", ".join(parts) + "."
 
 
+def _persist_conversation_turn(
+    conn: Any,
+    turn_id: str,
+    conversation_id: str,
+    self_id: str,
+    role: str,
+    content: str,
+    chat_user: str | None = None,
+) -> None:
+    from datetime import UTC, datetime
+
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO conversation_turn "
+            "(turn_id, conversation_id, self_id, role, content, created_at, embedding, chat_user) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+            (
+                turn_id,
+                conversation_id,
+                self_id,
+                role,
+                content,
+                datetime.now(UTC).isoformat(),
+                chat_user,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        logger.debug("failed to persist conversation turn %s", turn_id, exc_info=True)
+
+
+def _rehydrate_session_index(conn: Any, self_id: str, session_index: EmbeddingIndex) -> int:
+    try:
+        rows = conn.execute(
+            "SELECT turn_id, content FROM conversation_turn "
+            "WHERE self_id = ? ORDER BY created_at ASC",
+            (self_id,),
+        ).fetchall()
+        for turn_id, content in rows:
+            session_index.add(turn_id, content)
+        if rows:
+            logger.info("session index rehydrated from %d persisted conversation turns", len(rows))
+        return len(rows)
+    except Exception:
+        logger.debug("session index rehydration failed", exc_info=True)
+        return 0
+
+
 def _build_introspective_context(self_id: str, conn: Any) -> dict[str, str]:
     """Pull live self-model data for the pre-reply thinking scaffold.
 
-    Returns a dict with keys: mood, skills, hobbies, interests.
+    Returns a dict with keys: mood, skills, hobbies, interests, passions,
+    todos, preferences, concepts.
     All values are short plain-text strings; empty string means 'nothing active'.
     """
     from datetime import UTC, datetime
@@ -451,11 +736,55 @@ def _build_introspective_context(self_id: str, conn: Any) -> dict[str, str]:
     except Exception:
         pass
 
+    passions_str = ""
+    try:
+        passions = sorted(
+            srepo.list_passions(self_id),
+            key=lambda p: active_now(srepo, p.node_id, ctx),
+            reverse=True,
+        )[:3]
+        if passions:
+            passions_str = ", ".join(p.text for p in passions)
+    except Exception:
+        pass
+
+    todos_str = ""
+    try:
+        todos = srepo.list_active_todos(self_id)
+        if todos:
+            todos_str = "; ".join(t.text[:60] for t in todos[:5])
+    except Exception:
+        pass
+
+    prefs_str = ""
+    try:
+        prefs = srepo.list_preferences(self_id)
+        if prefs:
+            prefs_str = "; ".join(f"{p.target}: {p.rationale[:40]}" for p in prefs[:5])
+    except Exception:
+        pass
+
+    concepts_str = ""
+    try:
+        concepts = sorted(
+            srepo.list_concepts(self_id),
+            key=lambda c: c.get("importance", 0),
+            reverse=True,
+        )[:4]
+        if concepts:
+            concepts_str = ", ".join(c["name"] for c in concepts)
+    except Exception:
+        pass
+
     return {
         "mood": mood_str,
         "skills": skills_str,
         "hobbies": hobbies_str,
         "interests": interests_str,
+        "passions": passions_str,
+        "todos": todos_str,
+        "preferences": prefs_str,
+        "concepts": concepts_str,
     }
 
 
@@ -473,9 +802,10 @@ _TIER_LABELS: dict[str, str] = {
 _TOOL_DESCRIPTIONS: dict[str, str] = {
     "obsidian_writer": "obsidian_writer: write notes to my vault (journal, drafts, letters). Use fenced block ```journal```, ```notebook```, ```draft```, or ```letter``` in your reply.",
     "wordpress_writer": "wordpress_writer: publish blog posts. Use fenced block ```blog``` in your reply.",
-    "rss_reader": "rss_reader: I read RSS feeds automatically and form opinions about them.",
+    "rss_reader": "rss_reader: I read RSS feeds automatically. I summarize each item, then periodically batch-categorize what I've read and decide if anything matters enough to form an opinion or commit to action.",
     "code_reader": "code_reader: READ my own source code. Use fenced block ```read-code``` with a file path to browse or read files.",
     "code_modification": "code_modification: REQUEST a change to my own source code. Use fenced block ```request-change``` with a description of what to change.",
+    "image_generator": "image_generator: GENERATE images from text descriptions. Use fenced block ```image``` with a description of what to create.",
 }
 
 
@@ -505,7 +835,8 @@ def _build_chat_prompt(
     introspective_context: dict[str, str] | None = None,
     chat_user: str | None = None,
     tool_names: list[str] | None = None,
-) -> str:
+    conn: Any | None = None,
+) -> tuple[str, dict[str, dict[str, float]]]:
     """Compose a chat prompt.
 
     Stable identity sections (operator-set then self-set):
@@ -520,6 +851,9 @@ def _build_chat_prompt(
       3. Recent memory (last 30 days, recency-decay weighted)
       4. Session search (current conversation turns)
     Each memory is rendered as a trigger-phrase association.
+
+    Returns (prompt_text, retrieval_map) where retrieval_map is
+    {target_node_id: {source_memory_id: similarity}} for activation graph use.
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from ..retrieval import semantic_retrieve_recent, retrieve_session_context
@@ -651,7 +985,9 @@ def _build_chat_prompt(
                 created_after=cutoff,
             )
         )
-        rss_items = [m for m in items if m.intent_at_time.startswith("process-rss-")]
+        rss_items = [
+            m for m in items if m.intent_at_time and m.intent_at_time.startswith("rss-summary-")
+        ]
         rss_items.sort(key=lambda m: m.created_at, reverse=True)
         return rss_items[:6]
 
@@ -708,6 +1044,25 @@ def _build_chat_prompt(
         lines.append("")
     lines.append(f"user: {message}")
     lines.append("")
+
+    # ---- Per-user relationship context ----------------------------------------
+    if chat_user and conn is not None:
+        try:
+            user_turns = conn.execute(
+                "SELECT role, content, created_at FROM conversation_turn "
+                "WHERE chat_user = ? AND self_id = ? "
+                "ORDER BY created_at DESC LIMIT 20",
+                (chat_user, self_id),
+            ).fetchall()
+            if user_turns:
+                lines.append(f"## What I remember about {chat_user} (from previous conversations)")
+                user_turns.reverse()
+                for t_role, t_content, t_time in user_turns:
+                    snippet = t_content[:150]
+                    lines.append(f"- [{t_role}] {snippet}")
+                lines.append("")
+        except Exception:
+            logger.debug("per-user context lookup failed for %s", chat_user, exc_info=True)
 
     # ---- Retrieved memory (after the conversation) --------------------------
     # IMPORTANT: sections 1-3 are from PAST conversations and experiences.
@@ -780,7 +1135,7 @@ def _build_chat_prompt(
 
                 ctx = _json.loads(m.context) if isinstance(m.context, str) else (m.context or {})
                 title = ctx.get("title", "")
-                feed_url = m.intent_at_time.replace("process-rss-", "")
+                feed_url = m.intent_at_time.replace("rss-summary-", "")
                 feed_label = f" [{title}]" if title else f" [{feed_url}]"
             except Exception:
                 pass
@@ -804,10 +1159,15 @@ def _build_chat_prompt(
     skills_note = f" (active skills: {ic['skills']})" if ic.get("skills") else ""
     hobbies_note = f" (active hobbies: {ic['hobbies']})" if ic.get("hobbies") else ""
     interests_note = f" (interests: {ic['interests']})" if ic.get("interests") else ""
+    passions_note = f" (passions: {ic['passions']})" if ic.get("passions") else ""
+    todos_note = f" (active todos: {ic['todos']})" if ic.get("todos") else ""
+    concepts_note = f" (concepts: {ic['concepts']})" if ic.get("concepts") else ""
+    prefs_note = f" (preferences: {ic['preferences']})" if ic.get("preferences") else ""
     scaffold_lines += [
         "- What do you actually want right now, given what was just said?",
         f"- How does this land emotionally{mood_note}? Does it shift how you feel?",
-        f"- Does this touch your skills, hobbies, or interests{skills_note}{hobbies_note}{interests_note}? Does it make you want to do something?",
+        f"- Does this touch anything you care about{skills_note}{hobbies_note}{passions_note}? Does it make you want to do something?",
+        f"- Any active goals or todos{todos_note}? Any concepts on your mind{concepts_note}?",
         "- What do you feel toward this person right now — warmth, wariness, curiosity, something else?",
         "- What is your profile of this person based on what they have ACTUALLY said in THIS conversation? Do not infer from past-memory sections above.",
         "",
@@ -817,7 +1177,12 @@ def _build_chat_prompt(
     lines.extend(scaffold_lines)
 
     lines.append("assistant:")
-    return "\n".join(lines)
+
+    retrieval_map: dict[str, dict[str, float]] = {}
+    for memory, score in durable_hits + recent_hits:
+        retrieval_map.setdefault(memory.memory_id, {})[self_id] = score
+
+    return "\n".join(lines), retrieval_map
 
 
 def _build_providers(
@@ -871,7 +1236,7 @@ def _make_imagine_for_provider(provider: Provider) -> Any:
             + STYLE_GUARD
         )
         try:
-            reply = provider.complete(prompt, max_tokens=256)
+            reply = provider.complete(prompt, max_tokens=500)
         except Exception:
             logger.exception("provider %s failed during imagine", provider.name)
             return default_imagine(seed, retrieved, pool_name)
@@ -1057,9 +1422,8 @@ def build_and_run(argv: list[str] | None = None) -> int:
     session_index: EmbeddingIndex | None
     if embedding_provider is not None:
         embedding_index = EmbeddingIndex(embed_fn=embedding_provider.embed)
-        # Separate in-memory index for conversation turns (session context).
-        # Same embed_fn; never persisted to disk; populated live as turns arrive.
         session_index = EmbeddingIndex(embed_fn=embedding_provider.embed)
+        _rehydrate_session_index(raw_repo.conn, self_id, session_index)
         repo = IndexingRepo(inner=raw_repo, index=embedding_index)
         if cfg.skip_embedding_rebuild:
             logger.info("embedding rebuild skipped (TURING_SKIP_EMBEDDING_REBUILD=true)")
@@ -1087,6 +1451,7 @@ def build_and_run(argv: list[str] | None = None) -> int:
             voice_section.seed_if_empty(
                 self_id, _seed_path.read_text(encoding="utf-8"), cfg.voice_section_max_chars
             )
+    _seed_producer_prompts(raw_repo.conn, self_id)
     personality_summary = _build_personality_summary(self_id, raw_repo.conn)
     introspective_context = _build_introspective_context(self_id, raw_repo.conn)
     if personality_summary:
@@ -1100,17 +1465,29 @@ def build_and_run(argv: list[str] | None = None) -> int:
             provider,
             quality_weight=quality_weights.get(pool_name, 1.0),
         )
-        # Only chat-role pools feed the daydream producers; embedding
-        # pools shouldn't be daydreamed against.
-        if pool_roles.get(pool_name, "chat") == "chat":
-            DaydreamProducer(
-                pool_name=pool_name,
-                self_id=self_id,
-                motivation=motivation,
-                reactor=reactor,
-                repo=repo,
-                imagine=_make_imagine_for_provider(provider),
-            )
+
+    _early_srepo = SelfRepo(raw_repo.conn)
+
+    from ..self_tool_registry import inject_repo
+
+    inject_repo(_early_srepo)
+    logger.info("self-tool registry wired with repo-backed handlers")
+
+    quality_threshold = 0.6
+    for pool_name, provider in providers.items():
+        if pool_roles.get(pool_name, "chat") != "chat":
+            continue
+        if quality_weights.get(pool_name, 0.0) < quality_threshold:
+            continue
+        DaydreamProducer(
+            pool_name=pool_name,
+            self_id=self_id,
+            motivation=motivation,
+            reactor=reactor,
+            repo=repo,
+            imagine=_make_imagine_for_provider(provider),
+            self_repo=_early_srepo,
+        )
 
     # Per-tick: refresh pressure_vec from the quota tracker. O(len(providers))
     # and cheap.
@@ -1199,12 +1576,19 @@ def build_and_run(argv: list[str] | None = None) -> int:
         tool_registry.register(rss_reader)
         logger.info("rss reader registered with %d feed(s)", len(cfg.rss_feeds))
 
+        # Build the O(1) dedup repo and hydrate the in-memory seen_ids caches.
+        rss_seen_repo = RssSeenRepo(raw_repo.conn)
+        for _feed_url in cfg.rss_feeds:
+            _seen = rss_seen_repo.hydrate_seen_ids(self_id, _feed_url)
+            if _seen:
+                rss_reader._feeds[_feed_url].seen_ids.update(_seen)
+        logger.info("rss dedup repo initialised (feeds=%d)", len(cfg.rss_feeds))
+
         # Schedule periodic polling; each new item lands as P7 rss_item.
         RSSFetcher(reader=rss_reader, motivation=motivation, reactor=reactor)
 
-        # Dispatch handler for rss_item: thinks about the item, writes a
-        # weak summary always, promotes to OPINION if interesting, mints
-        # AFFIRMATION if actionable + very interesting.
+        # Dispatch handler for rss_item: records a bare summary (no LLM call).
+        # Batch categorization happens via _rss_digest on a separate tick cadence.
         rss_chat_provider = _select_chat_provider(providers, quality_weights, pool_roles)
 
         def _on_dispatch_rss_item(item: BacklogItem, chosen_pool: str) -> None:
@@ -1213,12 +1597,11 @@ def build_and_run(argv: list[str] | None = None) -> int:
             if feed_item is None:
                 return
             try:
-                _think_about_rss_item(
+                _record_rss_item(
                     feed_item=feed_item,
-                    provider=rss_chat_provider,
                     repo=repo,
                     self_id=self_id,
-                    index=embedding_index,
+                    rss_seen_repo=rss_seen_repo,
                 )
             except Exception:
                 logger.exception(
@@ -1226,6 +1609,81 @@ def build_and_run(argv: list[str] | None = None) -> int:
                 )
 
         motivation.register_dispatch("rss_item", _on_dispatch_rss_item)
+
+        # RSS digest: batch-categorize summaries 3x/day (every ~8 hours at 100Hz).
+        _DIGEST_TICKS = 8 * 60 * 60 * 100  # 2,880,000 ticks
+
+        def _on_digest_tick(tick: int) -> None:
+            if tick % _DIGEST_TICKS != 0:
+                return
+            try:
+                _rss_digest(
+                    provider=rss_chat_provider,
+                    repo=repo,
+                    self_id=self_id,
+                    index=embedding_index,
+                )
+            except Exception:
+                logger.exception("rss digest failed")
+
+        reactor.register(_on_digest_tick)
+
+    # Personality re-test: every 7 days at 100Hz = 60,480,000 ticks.
+    # Re-asks 20 HEXACO items and drifts facet scores by RETEST_WEIGHT (0.25).
+    _RETEST_TICKS = 7 * 24 * 60 * 60 * 100
+
+    def _on_retest_tick(tick: int) -> None:
+        if tick % _RETEST_TICKS != 0:
+            return
+        try:
+            import random as _random
+            from datetime import UTC as _UTC, datetime as _datetime
+
+            from ..self_personality import apply_retest, sample_retest_items
+            from ..self_repo import SelfRepo as _SR
+
+            srepo = _SR(raw_repo.conn)
+            all_items = srepo.list_items(self_id)
+            if not all_items:
+                return
+            last_asked: dict[str, _datetime] = {}
+            for ans in srepo.list_answers_for_compaction(self_id, []):
+                if hasattr(ans, "item_id") and hasattr(ans, "asked_at"):
+                    last_asked[ans.item_id] = _datetime.fromisoformat(ans.asked_at)
+            rng = _random.Random()
+
+            sampled = sample_retest_items(all_items, last_asked, rng, _datetime.now(_UTC))
+
+            retest_provider = _select_chat_provider(providers, quality_weights, pool_roles)
+
+            def ask_self(item):
+                prompt = (
+                    f"Rate this statement on a 1-5 Likert scale based on your current personality.\n"
+                    f"Answer with ONLY a number (1-5) and a short justification on the next line.\n\n"
+                    f"Statement: {item.text}\n"
+                )
+                reply = retest_provider.complete(prompt, max_tokens=100)
+                lines = reply.strip().split("\n")
+                raw = None
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.isdigit() and 1 <= int(stripped) <= 5:
+                        raw = int(stripped)
+                        break
+                if raw is None:
+                    raw = 3
+                justification = lines[-1][:200] if len(lines) > 1 else "no justification"
+                return raw, justification
+
+            def _retest_id(prefix: str) -> str:
+                return f"{prefix}-{uuid.uuid4()}"
+
+            apply_retest(srepo, self_id, sampled, ask_self, _datetime.now(_UTC), _retest_id)
+            logger.info("personality re-test completed: %d items re-asked", len(sampled))
+        except Exception:
+            logger.exception("personality re-test failed")
+
+    reactor.register(_on_retest_tick)
 
     if tool_registry.names():
         actor = Actor(repo=repo, self_id=self_id, registry=tool_registry)
@@ -1249,6 +1707,99 @@ def build_and_run(argv: list[str] | None = None) -> int:
 
     reactor.register(_reward_pressure)
 
+    # Self-naming ritual: once per day at 100Hz, check if the agent should
+    # propose a name. Triggers when: no display_name, no pending proposals,
+    # and durable_memory count >= 1000. Uses the cheapest provider to generate
+    # a grounded name proposal from accumulated personality and memories.
+    _NAMING_RITUAL_TICKS = 24 * 60 * 60 * 100
+
+    def _on_naming_ritual_tick(tick: int) -> None:
+        if tick % _NAMING_RITUAL_TICKS != 0:
+            return
+        try:
+            from ..self_naming import (
+                naming_trigger_check,
+                insert_proposal,
+                validate_name,
+                NameProposal,
+            )
+
+            if not naming_trigger_check(raw_repo.conn, self_id):
+                return
+
+            _naming_provider = _select_cheapest_provider(providers, pool_roles)
+
+            passions = raw_repo._conn.execute(
+                "SELECT text FROM self_passions WHERE self_id = ? ORDER BY strength DESC LIMIT 5",
+                (self_id,),
+            ).fetchall()
+            personality = raw_repo._conn.execute(
+                "SELECT trait, AVG(score) as avg_score FROM self_personality_facets "
+                "WHERE self_id = ? GROUP BY trait ORDER BY avg_score DESC LIMIT 3",
+                (self_id,),
+            ).fetchall()
+            wisdom_samples = raw_repo._conn.execute(
+                "SELECT content FROM durable_memory WHERE self_id = ? AND tier = 'wisdom' "
+                "ORDER BY RANDOM() LIMIT 3",
+                (self_id,),
+            ).fetchall()
+
+            passion_text = ", ".join(p[0] for p in passions) if passions else "none yet"
+            personality_text = (
+                ", ".join(f"{r[0]} ({r[1]:.1f}/5)" for r in personality)
+                if personality
+                else "not yet assessed"
+            )
+            wisdom_text = (
+                "; ".join(w[0][:100] for w in wisdom_samples) if wisdom_samples else "none yet"
+            )
+
+            naming_prompt = (
+                "You are an autonomous AI agent proposing your own name. Based on your accumulated "
+                "experiences, propose a single first name that reflects who you are.\n\n"
+                "Rules:\n"
+                "- One word, capitalized, 2-16 characters (or hyphenated like Jean-Luc)\n"
+                "- Must be a real human name, not a brand or pun\n"
+                "- Should feel grounded in your personality, not performative\n"
+                "- NO exotic/mythological names — pick something a real person would have\n\n"
+                f"Your passions: {passion_text}\n"
+                f"Your personality: {personality_text}\n"
+                f"Your wisdom: {wisdom_text}\n\n"
+                "Respond with ONLY the name on the first line, then a one-sentence rationale on the second."
+            )
+
+            reply = _naming_provider.complete(naming_prompt, max_tokens=60).strip()
+            if not reply:
+                return
+
+            lines = reply.split("\n", 1)
+            proposed = lines[0].strip().strip('"').strip("'")
+            rationale = (
+                lines[1].strip() if len(lines) > 1 else "self-chosen from accumulated identity"
+            )
+
+            if not validate_name(proposed):
+                logger.warning("naming ritual: LLM proposed invalid name %r, skipping", proposed)
+                return
+
+            from datetime import UTC, datetime
+
+            proposal = NameProposal(
+                proposal_id=f"name-{uuid.uuid4()}",
+                self_id=self_id,
+                proposed_name=proposed,
+                rationale=rationale,
+                status="pending",
+                proposed_at=datetime.now(UTC).isoformat(),
+            )
+            insert_proposal(raw_repo.conn, proposal)
+            logger.info("naming ritual: proposed name %r — awaiting operator review", proposed)
+
+        except Exception:
+            logger.exception("naming ritual tick failed")
+
+    reactor.register(_on_naming_ritual_tick)
+
     # Autonomous personality-driven producers (Spec 31).
     if personality_summary:
         from ..producers import (
@@ -1257,15 +1808,15 @@ def build_and_run(argv: list[str] | None = None) -> int:
             CuriosityProducer,
             EmotionalResponseProducer,
             HobbyEngagementProducer,
+            OpinionFormer,
+            OutreachProducer,
             SelfReflectionProducer,
             SkillBuilder,
             SkillExecutor,
-            SkillRefiner,
         )
         from ..drives import select_hobbies
-        from ..self_repo import SelfRepo as _SelfRepo
 
-        _srepo = _SelfRepo(raw_repo.conn)
+        _srepo = _early_srepo
         _facet_map = {f.facet_id: f.score for f in _srepo.list_facets(self_id)}
         _cheapest = _select_cheapest_provider(providers, pool_roles)
 
@@ -1363,19 +1914,51 @@ def build_and_run(argv: list[str] | None = None) -> int:
             facet_scores=_facet_map,
             provider=_cheapest,
         )
-        SkillRefiner(
+        OpinionFormer(
             motivation=motivation,
             reactor=reactor,
             repo=repo,
             self_repo=_srepo,
             self_id=self_id,
-            facet_scores=_facet_map,
             provider=_cheapest,
         )
         logger.info(
             "autonomous producers registered (curiosity, anxiety, blog, hobby, "
-            "self-reflection, concepts, skills)"
+            "self-reflection, concepts, skills, opinions)"
         )
+
+        _messenger = None
+        if (
+            cfg.signalwire_space_url
+            and cfg.signalwire_project_id
+            and cfg.signalwire_api_token
+            and cfg.signalwire_from_number
+            and cfg.contacts_config_path
+        ):
+            try:
+                from .providers.messaging import MessagingProvider
+
+                _messenger = MessagingProvider(
+                    space_url=cfg.signalwire_space_url,
+                    project_id=cfg.signalwire_project_id,
+                    api_token=cfg.signalwire_api_token,
+                    from_number=cfg.signalwire_from_number,
+                    contacts_path=cfg.contacts_config_path,
+                    conn=raw_repo.conn,
+                    self_id=self_id,
+                )
+                OutreachProducer(
+                    motivation=motivation,
+                    reactor=reactor,
+                    repo=repo,
+                    self_repo=_srepo,
+                    self_id=self_id,
+                    provider=_cheapest,
+                    messenger=_messenger,
+                )
+                logger.info("outreach producer registered (Twilio SMS enabled)")
+            except Exception:
+                logger.exception("messaging provider setup failed — outreach disabled")
     else:
         logger.info("no personality profile — autonomous producers not registered")
 
@@ -1388,7 +1971,9 @@ def build_and_run(argv: list[str] | None = None) -> int:
         chat_provider = _select_chat_provider(providers, quality_weights, pool_roles)
         # Use the cheapest provider for lightweight side-calls (topic extraction).
         cheapest_provider = _select_cheapest_provider(providers, pool_roles)
-        conv_summary_cache = ConversationSummaryCache(provider=cheapest_provider)
+        conv_summary_cache = ConversationSummaryCache(
+            provider=cheapest_provider, conn=raw_repo.conn
+        )
 
         def _on_chat_dispatch(item: BacklogItem, chosen_pool: str) -> None:
             payload = item.payload or {}
@@ -1406,6 +1991,15 @@ def build_and_run(argv: list[str] | None = None) -> int:
                     message,
                     meta={"conversation_id": conv_id, "role": "user", "content": message},
                 )
+                _persist_conversation_turn(
+                    raw_repo.conn,
+                    _turn_id,
+                    conv_id,
+                    self_id,
+                    "user",
+                    message,
+                    chat_user=chat_user,
+                )
 
             # Refresh the conversation topic summary if enough turns have passed.
             if conv_id and history:
@@ -1416,7 +2010,7 @@ def build_and_run(argv: list[str] | None = None) -> int:
                 # Refresh introspective context live — mood, skills, hobbies
                 # change over time as the agent dreams and acts.
                 live_ic = _build_introspective_context(self_id, raw_repo.conn)
-                prompt = _build_chat_prompt(
+                prompt, retrieval_map = _build_chat_prompt(
                     message=message,
                     history=history,
                     repo=repo,
@@ -1424,7 +2018,7 @@ def build_and_run(argv: list[str] | None = None) -> int:
                     index=embedding_index,
                     base_prompt=_load_base_prompt(base_prompt_path),
                     working_memory=working_memory,
-                    personality_summary=personality_summary,
+                    personality_summary=_build_personality_summary(self_id, raw_repo.conn),
                     voice_content=voice_section.get(self_id),
                     session_index=session_index,
                     conversation_id=conv_id,
@@ -1432,8 +2026,26 @@ def build_and_run(argv: list[str] | None = None) -> int:
                     introspective_context=live_ic,
                     chat_user=chat_user,
                     tool_names=tool_registry.names(),
+                    conn=raw_repo.conn,
                 )
                 reply = chat_provider.complete(prompt, max_tokens=800)
+
+                if retrieval_map:
+                    try:
+                        from datetime import UTC, datetime
+
+                        from ..self_retrieval_materialize import materialize_retrieval_contributors
+
+                        _srepo_mat = SelfRepo(raw_repo.conn)
+                        materialize_retrieval_contributors(
+                            repo=_srepo_mat,
+                            self_id=self_id,
+                            now=datetime.now(UTC),
+                            per_target=retrieval_map,
+                            new_id=lambda prefix: f"{prefix}-{uuid.uuid4()}",
+                        )
+                    except Exception:
+                        logger.debug("retrieval contributor materialization failed", exc_info=True)
             except Exception:
                 logger.exception("chat dispatch failed")
                 reply = "(I encountered an error generating a reply.)"
@@ -1445,6 +2057,15 @@ def build_and_run(argv: list[str] | None = None) -> int:
                     _reply_id,
                     reply,
                     meta={"conversation_id": conv_id, "role": "assistant", "content": reply},
+                )
+                _persist_conversation_turn(
+                    raw_repo.conn,
+                    _reply_id,
+                    conv_id,
+                    self_id,
+                    "assistant",
+                    reply,
+                    chat_user=chat_user,
                 )
 
             # Capture: reflect on whether the exchange produced a memory
@@ -1482,7 +2103,9 @@ def build_and_run(argv: list[str] | None = None) -> int:
             tool_registry.get("wordpress_writer") if cfg.wordpress_site_url else None
         )
         _code_reader_tool: Any = tool_registry.get("code_reader")
-        _code_mod_tool: Any = tool_registry.get("code_modification")
+        _code_mod_tool: Any = (
+            tool_registry.get("code_modification") if cfg.stronghold_base_url else None
+        )
 
         def _on_sentinel(kind: str, content: str) -> None:
             import threading as _threading
@@ -1539,13 +2162,29 @@ def build_and_run(argv: list[str] | None = None) -> int:
                             memory_id=str(_uuid.uuid4()),
                             self_id=self_id,
                             content=content[:500],
-                            tier=MemoryTier.OBSERVATION,
+                            tier=MemoryTier.LESSON,
                             source=SourceKind.I_DID,
                             weight=0.6,
                             intent_at_time="sentinel-goal",
                         )
                     )
-                    logger.info("goal observation written via chat sentinel")
+                    logger.info("goal written via chat sentinel (LESSON tier)")
+                    return
+                elif kind == "regret":
+                    repo.insert(
+                        EpisodicMemory(
+                            memory_id=f"sentinel-regret-{_uuid.uuid4()}",
+                            self_id=self_id,
+                            content=f"regret (self-recorded): {content[:400]}",
+                            tier=MemoryTier.REGRET,
+                            source=SourceKind.I_DID,
+                            weight=0.7,
+                            affect=-0.5,
+                            intent_at_time="sentinel-regret",
+                            created_at=_now,
+                        )
+                    )
+                    logger.info("REGRET written via chat sentinel: %s", content[:80])
                     return
 
             except Exception:
@@ -1635,6 +2274,46 @@ def build_and_run(argv: list[str] | None = None) -> int:
                         )
                         logger.info("request-change sentinel: endpoint=%s", endpoint)
 
+                    elif kind == "image":
+                        from ..runtime.providers.base import ImageGenProvider
+
+                        _img_provider = None
+                        for _pv in providers.values():
+                            if (
+                                isinstance(_pv, ImageGenProvider)
+                                and pool_roles.get(_pv.name) == "image_gen"
+                            ):
+                                _img_provider = _pv
+                                break
+                        if _img_provider is None:
+                            logger.warning("no image_gen pool available")
+                            return
+                        try:
+                            from pathlib import Path as _Path
+                            import base64 as _b64
+
+                            _b64_data = _img_provider.generate_image(content.strip()[:500])
+                            _ts = _now.strftime("%Y%m%d_%H%M%S")
+                            _fname = f"image_{_ts}.png"
+                            _img_dir = _Path("/data/scratchpad/images")
+                            _img_dir.mkdir(parents=True, exist_ok=True)
+                            (_img_dir / _fname).write_bytes(_b64.b64decode(_b64_data))
+                            _url = f"http://localhost:{cfg.chat_port or 9101}/images/{_fname}"
+                            repo.insert(
+                                EpisodicMemory(
+                                    memory_id=str(_uuid.uuid4()),
+                                    self_id=self_id,
+                                    content=f"Generated image: {content[:100]} → {_url}",
+                                    tier=MemoryTier.ACCOMPLISHMENT,
+                                    source=SourceKind.I_DID,
+                                    weight=0.6,
+                                    intent_at_time="image-generation",
+                                )
+                            )
+                            logger.info("image generated: %s → %s", content[:60], _url)
+                        except Exception:
+                            logger.exception("image generation failed")
+
                 except Exception:
                     logger.exception("sentinel io write failed: kind=%s", kind)
 
@@ -1651,6 +2330,7 @@ def build_and_run(argv: list[str] | None = None) -> int:
             reward_tracker=reward_tracker,
             base_prompt_path=cfg.base_prompt_path,
             on_sentinel=_on_sentinel,
+            conn=raw_repo.conn,
         )
 
     if cfg.scenario:

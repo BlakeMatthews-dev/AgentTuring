@@ -318,10 +318,11 @@ async def create_container(config: StrongholdConfig) -> Container:
         permission_table=permission_table,
         audit_log=audit_log,
     )
+    tracer: TracingBackend
     if config.phoenix_endpoint:
-        tracer: TracingBackend = PhoenixTracingBackend(endpoint=config.phoenix_endpoint)
+        tracer = PhoenixTracingBackend(endpoint=config.phoenix_endpoint)
     else:
-        tracer: TracingBackend = NoopTracingBackend()
+        tracer = NoopTracingBackend()
     context_builder = ContextBuilder()
     intent_registry = IntentRegistry()
 
@@ -365,6 +366,8 @@ async def create_container(config: StrongholdConfig) -> Container:
     )
     from stronghold.tools.workspace import WORKSPACE_TOOL_DEF, WorkspaceManager  # noqa: PLC0415
 
+    from stronghold.tools.canvas_book import CANVAS_BOOK_TOOL_DEF, CanvasBookExecutor  # noqa: PLC0415
+
     github_tool = GitHubToolExecutor()
     tool_registry.register(GITHUB_TOOL_DEF, github_tool.execute)
 
@@ -376,6 +379,9 @@ async def create_container(config: StrongholdConfig) -> Container:
 
     workspace = WorkspaceManager()
     tool_registry.register(WORKSPACE_TOOL_DEF, workspace.execute)
+
+    canvas_book = CanvasBookExecutor()
+    tool_registry.register(CANVAS_BOOK_TOOL_DEF, canvas_book.execute)
 
     # Quality gate convenience tools
     qg = QualityGateExecutor(shell)
@@ -431,6 +437,20 @@ async def create_container(config: StrongholdConfig) -> Container:
 
     coin_ledger = PgCoinLedger(db_pool, config) if db_pool else NoOpCoinLedger()
 
+    # Learning approval gate + promoter must exist before create_agents so each
+    # Agent receives the promoter at construction. Wiring them after create_agents
+    # leaves agent._learning_promoter as None and the auto-promotion path in
+    # Agent.handle silently no-ops.
+    from stronghold.memory.learnings.approval import LearningApprovalGate  # noqa: PLC0415
+    from stronghold.memory.learnings.promoter import LearningPromoter  # noqa: PLC0415
+
+    approval_gate = LearningApprovalGate()
+    learning_promoter = LearningPromoter(
+        learning_store,
+        threshold=config.learnings.promotion_threshold,
+        approval_gate=approval_gate,
+    )
+
     agents = await create_agents(
         agents_dir=agents_dir,
         prompt_manager=prompt_manager,
@@ -447,6 +467,8 @@ async def create_container(config: StrongholdConfig) -> Container:
         tracer=tracer,
         tool_executor=_tool_exec,
         sa_engine=sa_engine,
+        learning_promoter=learning_promoter,
+        tool_registry=tool_registry,
     )
 
     reactor = Reactor()
@@ -471,7 +493,7 @@ async def create_container(config: StrongholdConfig) -> Container:
 
     learning_promoter = LearningPromoter(
         learning_store,
-        threshold=5,
+        threshold=config.learnings.promotion_threshold,
         approval_gate=approval_gate,
     )
 
